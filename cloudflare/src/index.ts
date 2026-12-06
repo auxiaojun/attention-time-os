@@ -5,6 +5,12 @@
 // No token is ever logged or committed. Set tokens with the setup script
 // (see cloudflare/README.md) — they are stored hashed in D1 only.
 //
+// Parent PIN change (POST /parent/change-pin): the PIN itself is never
+// stored or logged — only its PBKDF2 salt+hash (same parameters as the
+// agent's core.hash_pin), kept in the pin_settings table and pushed to
+// the device in the heartbeat settings. The panel never receives the
+// hash (GET /parent/status returns usernames only).
+//
 // Time rules (confirmed 2026-12-06):
 // - Pool day is America/New_York calendar date, reset at midnight NY time.
 // - Default base: Mon-Fri 90 min, Sat-Sun 180 min (admin-adjustable in D1).
@@ -41,6 +47,61 @@ function isWeekendNY(now = new Date()): boolean {
 async function sha256Hex(s: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---- Parent PIN ----
+// PINs are 4–8 ASCII digits. The Worker hashes a new PIN with
+// PBKDF2-HMAC-SHA256, 200_000 iterations, 16-byte random salt — byte-for-byte
+// the same as the Windows agent's core.hash_pin (verified against Python's
+// hashlib), so the agent's verify_pin accepts the Worker-computed hash.
+const PIN_RE = /^\d{4,8}$/;
+
+async function hashPin(pin: string, salt: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: salt.buffer.slice(salt.byteOffset, salt.byteOffset + salt.byteLength), iterations: 200000, hash: "SHA-256" },
+    key, 256);
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+interface PinSettings {
+  pin_salt_hex: string;
+  pin_hash_hex: string;
+}
+
+async function getPin(env: Env): Promise<PinSettings | null> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT pin_salt_hex, pin_hash_hex FROM pin_settings WHERE family_id = 'family-1'",
+    ).first<{ pin_salt_hex: string; pin_hash_hex: string }>();
+    if (!row || !row.pin_salt_hex || !row.pin_hash_hex) return null;
+    return { pin_salt_hex: row.pin_salt_hex, pin_hash_hex: row.pin_hash_hex };
+  } catch {
+    // Table does not exist yet on a database created before PIN change.
+    return null;
+  }
+}
+
+async function savePin(env: Env, pin: PinSettings, nowSec: number): Promise<void> {
+  // Self-healing: create the table if this database predates PIN change,
+  // so change-pin works even before the schema migration is applied.
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS pin_settings (family_id TEXT PRIMARY KEY, pin_salt_hex TEXT NOT NULL, pin_hash_hex TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+  ).run();
+  await env.DB.prepare(
+    "INSERT INTO pin_settings (family_id, pin_salt_hex, pin_hash_hex, updated_at) VALUES ('family-1', ?, ?, ?) " +
+    "ON CONFLICT(family_id) DO UPDATE SET pin_salt_hex = excluded.pin_salt_hex, pin_hash_hex = excluded.pin_hash_hex, updated_at = excluded.updated_at",
+  ).bind(pin.pin_salt_hex, pin.pin_hash_hex, nowSec).run();
+}
+
+// Settings payload sent to the DEVICE (heartbeat / pool). Includes the PIN
+// salt+hash when the panel has set one — the agent needs it to verify the
+// parent PIN. Never used for the panel: /parent/status returns usernames only.
+async function deviceSettings(env: Env): Promise<UsernameSettings & Partial<PinSettings>> {
+  const s = await getSettings(env);
+  const pin = await getPin(env);
+  return pin ? { ...s, ...pin } : s;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -187,7 +248,7 @@ export default {
         const deviceId = url.searchParams.get("device_id") ?? "";
         if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
         const state = await poolState(env, date);
-        const settings = await getSettings(env);
+        const settings = await deviceSettings(env);
         return json({ ok: true, ...state, settings });
       }
 
@@ -247,7 +308,7 @@ export default {
             leaseRemaining = grant;
           }
         }
-        const settings = await getSettings(env);
+        const settings = await deviceSettings(env);
         return json({
           ok: true, date, remaining_seconds: fresh.remaining_seconds,
           consumed_seconds: fresh.consumed_seconds, locked: fresh.locked,
@@ -313,6 +374,27 @@ export default {
           "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
         ).bind(date, "set_usernames", `charlie=${charlie}; parents=${parents.join(", ")}`, nowSec).run();
         return json({ ok: true, settings });
+      }
+
+      // ---- POST /parent/change-pin { pin } ----
+      // The PIN itself is never stored or logged — only its PBKDF2
+      // salt+hash (same parameters as the agent's core.hash_pin). The
+      // agent picks it up on its next heartbeat (~60 s); the old PIN
+      // stops working then. No recovery: a forgotten PIN can only be
+      // replaced by setting a new one here (while logged into the
+      // panel) or by reinstalling (which sets a new install-time PIN).
+      if (path === "/parent/change-pin" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { pin?: unknown };
+        if (typeof body.pin !== "string" || !PIN_RE.test(body.pin)) return err("pin must be 4-8 digits");
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const saltHex = [...salt].map((b) => b.toString(16).padStart(2, "0")).join("");
+        const pinHash = await hashPin(body.pin, salt);
+        await savePin(env, { pin_salt_hex: saltHex, pin_hash_hex: pinHash }, nowSec);
+        await env.DB.prepare(
+          "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(date, "change_pin", "", nowSec).run();
+        return json({ ok: true });
       }
 
       // ---- GET /parent/status?date=... — panel view ----

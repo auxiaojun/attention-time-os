@@ -50,6 +50,15 @@
   </div>
 
   <div class="card">
+    <h2>修改家长 PIN</h2>
+    <p class="muted">PIN 只用来在查理的电脑上解锁 / 进入家长模式。改完约 60 秒内在电脑上生效（下次同步时），旧 PIN 随即失效，剩余额度不变。出于安全，当前 PIN 无法显示也无法找回 — 忘了 PIN 就在这里设个新的（登录面板不需要 PIN，只需要面板密码）。</p>
+    <label>新 PIN（4–8 位数字）<br><input id="newPin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="8" size="52" placeholder="4–8 位数字"></label><br>
+    <label>再输一次新 PIN<br><input id="confirmPin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="8" size="52" placeholder="和上面一致"></label><br>
+    <button id="changePinBtn">保存新 PIN</button>
+    <span id="pinMsg" class="muted"></span>
+  </div>
+
+  <div class="card">
     <h2>加 / 减时间</h2>
     <input id="deltaMin" type="number" value="10" min="-180" max="180" step="5"> 分钟
     <input id="deltaReason" placeholder="原因（可选）" size="24">
@@ -150,6 +159,20 @@ $('saveSettingsBtn').onclick = async () => {
   try {
     await api('/parent/settings', { method: 'POST', body: JSON.stringify({ charlie_username: charlie, parent_usernames: parents }) });
     msg.textContent = '已保存。电脑约 60 秒内生效，不用重装，剩余额度不变。';
+    await refresh();
+  } catch (e) { msg.textContent = '保存失败：' + e.message; }
+};
+$('changePinBtn').onclick = async () => {
+  const msg = $('pinMsg');
+  const pin = $('newPin').value.trim();
+  const confirm = $('confirmPin').value.trim();
+  if (!/^\d{4,8}$/.test(pin)) { msg.textContent = 'PIN 必须是 4–8 位数字。'; return; }
+  if (pin !== confirm) { msg.textContent = '两次输入不一致，请重新输入。'; return; }
+  msg.textContent = '保存中…';
+  try {
+    await api('/parent/change-pin', { method: 'POST', body: JSON.stringify({ pin }) });
+    $('newPin').value = ''; $('confirmPin').value = '';
+    msg.textContent = '已保存。新 PIN 约 60 秒内在电脑上生效，旧 PIN 随即失效。';
     await refresh();
   } catch (e) { msg.textContent = '保存失败：' + e.message; }
 };

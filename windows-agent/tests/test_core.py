@@ -12,9 +12,10 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from core import (DayState, base_limit_seconds, format_remaining,
-                  lease_to_issue, normalize_username, parse_username_mapping,
+                  lease_to_issue, normalize_username, parse_pin_mapping,
+                  parse_username_mapping,
                   remaining_seconds, should_count,
-                  should_lock, today_ny, verify_pin, hash_pin,
+                  should_lock, today_ny, validate_pin, verify_pin, hash_pin,
                   warnings_to_fire)
 from winapi import FakeWinApi
 
@@ -95,6 +96,44 @@ class TestPin(unittest.TestCase):
         self.assertTrue(verify_pin("123456", salt.hex(), h))
         self.assertFalse(verify_pin("654321", salt.hex(), h))
         self.assertFalse(verify_pin("123456", "00" * 16, h))
+
+    def test_pin_validation_4_to_8_digits_only(self):
+        self.assertTrue(validate_pin("1234"))
+        self.assertTrue(validate_pin("123456"))
+        self.assertTrue(validate_pin("12345678"))
+        self.assertFalse(validate_pin("123"))       # too short
+        self.assertFalse(validate_pin("123456789"))  # too long
+        self.assertFalse(validate_pin("12a4"))      # non-digit
+        self.assertFalse(validate_pin("123 4"))     # space is not a digit
+        self.assertFalse(validate_pin(""))          # empty
+        self.assertFalse(validate_pin(None))        # not a string
+        self.assertFalse(validate_pin(1234))        # int, not a string
+        self.assertFalse(validate_pin("１２３４"))  # full-width digits are not ASCII digits
+
+    def test_worker_pbkdf2_vector_verifies_in_python(self):
+        # Compatibility with the Worker: this vector was produced by the
+        # Worker's own algorithm (WebCrypto PBKDF2-HMAC-SHA256, 200_000
+        # iterations, 16-byte salt) in Node's WebCrypto and must verify
+        # with core.verify_pin / match core.hash_pin byte-for-byte.
+        # PIN "123456", salt 00112233445566778899aabbccddeeff.
+        salt_hex = "00112233445566778899aabbccddeeff"
+        hash_hex = "9a22915291a2630a52cd0cfd11ceb87ac96fe8128a62ace3cf923b643422f826"
+        self.assertTrue(verify_pin("123456", salt_hex, hash_hex))
+        self.assertFalse(verify_pin("000000", salt_hex, hash_hex))
+        self.assertEqual(hash_pin("123456", bytes.fromhex(salt_hex)), hash_hex)
+
+    def test_parse_pin_mapping_accepts_and_rejects(self):
+        good = {"pin_salt_hex": "ab" * 16, "pin_hash_hex": "cd" * 32}
+        self.assertEqual(parse_pin_mapping(good), ("ab" * 16, "cd" * 32))
+        self.assertIsNone(parse_pin_mapping({}))  # absent: keep local PIN
+        self.assertIsNone(parse_pin_mapping({"pin_salt_hex": "ab" * 16}))
+        self.assertIsNone(parse_pin_mapping({"pin_salt_hex": "ab" * 15,
+                                             "pin_hash_hex": "cd" * 32}))  # salt too short
+        self.assertIsNone(parse_pin_mapping({"pin_salt_hex": "zz" * 16,
+                                             "pin_hash_hex": "cd" * 32}))  # not hex
+        self.assertIsNone(parse_pin_mapping({"pin_salt_hex": "ab" * 16,
+                                             "pin_hash_hex": "cd" * 31}))  # hash too short
+        self.assertIsNone(parse_pin_mapping(None))
 
 
 class TestFakeWinApiDisplayLogic(unittest.TestCase):
@@ -218,6 +257,107 @@ class TestAgentUsernameChange(unittest.TestCase):
         self.assertEqual(loaded.charlie_username, "charlie2")
         self.assertEqual(loaded.parent_usernames, ("xiaojun", "hui"))
         self.assertEqual(loaded.consumed_seconds, 500)
+
+
+class TestAgentPinSync(unittest.TestCase):
+    """A PIN changed in the panel is applied on the next heartbeat:
+    old PIN stops working, new PIN works, config.json on disk is updated,
+    and the pool/lease are untouched. No PIN in the payload = no change."""
+
+    def _make_agent(self, pin="1111"):
+        import json
+        import secrets
+        import tempfile
+        from agent import Agent
+        from state import StateStore
+        tmp = tempfile.mkdtemp()
+        salt = secrets.token_bytes(16)
+        config = {"worker_url": "https://example.workers.dev", "device_id": "win-1",
+                  "device_token": "t", "charlie_username": "charlie",
+                  "parent_admin_username": "xiaojun",
+                  "pin_salt_hex": salt.hex(),
+                  "pin_hash_hex": hash_pin(pin, salt)}
+        cfg_path = os.path.join(tmp, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        api = FakeWinApi(display_on=True, username="charlie")
+        agent = Agent(config, api, None,
+                      StateStore(os.path.join(tmp, "state.bin")), cfg_path)
+        return agent, cfg_path
+
+    def _server_pin(self, pin):
+        import secrets
+        salt = secrets.token_bytes(16)
+        return {"pin_salt_hex": salt.hex(), "pin_hash_hex": hash_pin(pin, salt)}
+
+    def test_sync_applies_new_pin_and_old_pin_stops_working(self):
+        import json
+        import urllib.error
+        agent, cfg_path = self._make_agent(pin="1111")
+        self.assertTrue(agent.try_parent_pin("1111"))
+        agent.state.consumed_seconds = 1000
+        agent.state.lease_remaining_seconds = 1800
+
+        server_pin = self._server_pin("2222")
+
+        class FakeClient:
+            def heartbeat(self, *a):
+                return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
+                        "consumed_seconds": 1000, "locked": False,
+                        "settings": {"charlie_username": "charlie",
+                                     "parent_usernames": ["xiaojun"],
+                                     **server_pin}}
+        agent.client = FakeClient()
+        agent.sync()
+        self.assertTrue(agent.try_parent_pin("2222"))
+        self.assertFalse(agent.try_parent_pin("1111"))
+        # Persisted to config.json on disk (in place, same file).
+        with open(cfg_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["pin_salt_hex"], server_pin["pin_salt_hex"])
+        self.assertEqual(saved["pin_hash_hex"], server_pin["pin_hash_hex"])
+        # Pool/lease untouched by the PIN change.
+        self.assertEqual(agent.state.consumed_seconds, 1000)
+        self.assertEqual(agent.state.lease_remaining_seconds, 1800)
+
+    def test_sync_without_pin_keeps_local_pin(self):
+        agent, _ = self._make_agent(pin="1111")
+
+        class FakeClient:
+            def heartbeat(self, *a):
+                return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
+                        "consumed_seconds": 1000, "locked": False,
+                        "settings": {"charlie_username": "charlie",
+                                     "parent_usernames": ["xiaojun"]}}
+        agent.client = FakeClient()
+        agent.sync()
+        self.assertTrue(agent.try_parent_pin("1111"))
+
+    def test_sync_with_invalid_pin_payload_keeps_local_pin(self):
+        agent, _ = self._make_agent(pin="1111")
+
+        class FakeClient:
+            def heartbeat(self, *a):
+                return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
+                        "consumed_seconds": 1000, "locked": False,
+                        "settings": {"charlie_username": "charlie",
+                                     "parent_usernames": ["xiaojun"],
+                                     "pin_salt_hex": "zz" * 16,
+                                     "pin_hash_hex": "cd" * 32}}
+        agent.client = FakeClient()
+        agent.sync()
+        self.assertTrue(agent.try_parent_pin("1111"))
+        self.assertFalse(agent.try_parent_pin("2222"))
+
+    def test_apply_pin_same_hash_is_noop(self):
+        import json
+        agent, cfg_path = self._make_agent(pin="1111")
+        with open(cfg_path, encoding="utf-8") as f:
+            before = json.load(f)
+        changed = agent.apply_pin({"pin_salt_hex": before["pin_salt_hex"],
+                                   "pin_hash_hex": before["pin_hash_hex"]})
+        self.assertFalse(changed)
+        self.assertTrue(agent.try_parent_pin("1111"))
 
 
 if __name__ == "__main__":

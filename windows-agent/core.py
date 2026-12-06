@@ -163,6 +163,42 @@ def format_remaining(seconds: int) -> str:
 
 
 # --- Parent PIN: PBKDF2-HMAC-SHA256, never store the PIN itself. ---
+# The PIN is set at install time, but it is NOT fixed there: the parent
+# panel can change it (POST /parent/change-pin). The Worker hashes the new
+# PIN with the SAME parameters as hash_pin below (PBKDF2-HMAC-SHA256,
+# 200_000 iterations, 16-byte salt) and pushes salt+hash to the agent on
+# the next heartbeat; the agent applies it to config.json with no
+# reinstall. The PIN itself is never stored, logged, or returned by the
+# server — only salt+hash travel, and only to the device (never to the
+# panel). A forgotten PIN has no recovery: reinstall and set a new one.
+
+_PIN_RE = _re.compile(r"^[0-9]{4,8}$")  # ASCII digits only: Python's \d
+# would also match full-width digits, but the Worker's /^\d{4,8}$/ and the
+# panel's check are ASCII-only, so all three must agree.
+_HEX_RE = _re.compile(r"^[0-9a-fA-F]+$")
+
+
+def validate_pin(pin: object) -> bool:
+    """True iff pin is a string of 4–8 ASCII digits."""
+    return isinstance(pin, str) and _PIN_RE.match(pin) is not None
+
+
+def parse_pin_mapping(payload: object) -> tuple[str, str] | None:
+    """Parse a server PIN payload ({pin_salt_hex, pin_hash_hex}).
+    Returns (salt_hex_lower, hash_hex_lower) or None if absent/invalid.
+    Salt must be 16 bytes (32 hex chars), hash 32 bytes (64 hex chars)."""
+    if not isinstance(payload, dict):
+        return None
+    salt = payload.get("pin_salt_hex")
+    h = payload.get("pin_hash_hex")
+    if not isinstance(salt, str) or not isinstance(h, str):
+        return None
+    if len(salt) != 32 or len(h) != 64:
+        return None
+    if not _HEX_RE.match(salt) or not _HEX_RE.match(h):
+        return None
+    return salt.lower(), h.lower()
+
 
 def hash_pin(pin: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, 200_000).hex()

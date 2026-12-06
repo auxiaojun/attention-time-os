@@ -149,18 +149,31 @@ remove local config/state — server history in D1 is untouched).
   characters; 1–4 super-admin usernames. Invalid values are rejected by
   both the Worker and the panel with a plain-Chinese message.
 
-## 5. How the parent PIN is set / used
+## 5. How the parent PIN is set / used (changeable in the panel)
 
 - Set once at install via a secure prompt. Never written to disk, never
   logged. Stored as `pin_salt_hex` + `pin_hash_hex` in `config.json`
   (ACL: SYSTEM + Administrators only).
 - Used in exactly two places: the full-screen LockScreen on the laptop, and
   (indirectly) nowhere else — the parent panel uses the separate parent
-  *token*, not the PIN. To change the PIN, re-run `install.ps1`
-  (it overwrites the hash) or edit `config.json` via the setup helper.
-  There is no "forgot PIN" recovery on the laptop by design; if the PIN is
-  lost, the parent can still add time / unlock remotely from the panel,
-  then re-run the installer to set a new PIN.
+  *token*, not the PIN.
+- **To change the PIN later, use the parent panel → 修改家长 PIN card:**
+  enter the new PIN twice (4–8 digits) and save. The Worker hashes it
+  (PBKDF2-HMAC-SHA256, 200_000 iterations — the same parameters as the
+  agent's `core.hash_pin`) and stores only salt+hash in the new
+  `pin_settings` table in D1. The Windows agent picks the new salt+hash up
+  on its next heartbeat — **within ~60 s, no restart, no reinstall** —
+  writes it into `config.json` (in place, so the file's ACLs survive),
+  and the old PIN stops working immediately. The shared pool and lease
+  are untouched. No reinstall is needed to change the PIN.
+- The PIN itself is never stored, logged, or returned by the server: the
+  panel never receives the hash (`GET /parent/status` returns usernames
+  only); only the device gets salt+hash in its heartbeat settings.
+- There is no "forgot PIN" recovery on the laptop by design. If the PIN
+  is lost, log into the panel (the panel password is separate from the
+  PIN) and set a new PIN in the 修改家长 PIN card — no reinstall needed.
+  Reinstalling also sets a new install-time PIN, but it is no longer the
+  only way.
 
 ## 6. Known limits (read before installing)
 

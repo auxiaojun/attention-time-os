@@ -23,6 +23,12 @@ Usernames: config.json holds INITIAL values only. The server mapping
 (family_settings, edited in the parent panel) is authoritative and is
 applied on every heartbeat; offline the agent keeps the last-known
 mapping from state.bin. A username change never resets the pool.
+Parent PIN: config.json holds the INSTALL-time PIN (salt+hash) only as
+the initial value. The panel can change it (POST /parent/change-pin);
+the Worker hashes the new PIN and pushes salt+hash in the heartbeat
+settings, and the agent applies it to config.json on the next heartbeat
+(~60 s, no reinstall). The PIN itself is never stored, logged, or sent
+to the server in any form except as a fresh salt+hash from the Worker.
 Parent mode: entering the correct parent PIN (PBKDF2 hash in config)
 starts a temporary parent session on Charlie's desktop: metering pauses,
 a banner is shown, and it auto-ends on lock / switch-user / 2-3 min idle,
@@ -53,7 +59,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import (DayState, PARENT_MODE_IDLE_TIMEOUT_SECONDS,
                   RELOCK_POLL_SECONDS, base_limit_seconds, normalize_username,
-                  parse_username_mapping, should_count,
+                  parse_pin_mapping, parse_username_mapping, should_count,
                   should_lock, today_ny, verify_pin, warnings_to_fire)
 from state import StateStore
 from winapi import WinApi
@@ -114,8 +120,12 @@ class SyncClient:
 
 class Agent:
     def __init__(self, config: dict, api: WinApi, client: SyncClient,
-                 store: StateStore):
+                 store: StateStore, config_path: str = CONFIG_PATH):
         self.cfg = config
+        # Path of config.json (injectable for tests). Written IN PLACE on
+        # PIN change so the file's NTFS ACLs (SYSTEM + Administrators
+        # only, set by the installer) survive the rewrite.
+        self.config_path = config_path
         self.api = api
         self.client = client
         self.store = store
@@ -170,6 +180,43 @@ class Agent:
             self.state.parent_usernames = parents
             self.store.save(self.state)
         return changed
+
+    def _save_config(self) -> None:
+        """Rewrite config.json IN PLACE (same file, so its NTFS ACLs set
+        by the installer — SYSTEM + Administrators only — are preserved).
+        Never write the PIN itself; only salt+hash live in this file."""
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self.cfg, f, indent=2)
+
+    def apply_pin(self, payload: object) -> bool:
+        """Apply a server PIN mapping ({pin_salt_hex, pin_hash_hex}).
+        Returns True if the PIN changed. The new PIN takes effect
+        immediately in memory and is persisted to config.json; the pool
+        and lease are untouched. If the server sent no PIN (old Worker
+        or PIN never changed in the panel) the local PIN is unchanged.
+        The file is written BEFORE memory is updated, so a failed write
+        leaves the old PIN active and the next heartbeat retries."""
+        parsed = parse_pin_mapping(payload)
+        if parsed is None:
+            return False
+        salt_hex, hash_hex = parsed
+        if (salt_hex == self.cfg.get("pin_salt_hex")
+                and hash_hex == self.cfg.get("pin_hash_hex")):
+            return False
+        new_cfg = dict(self.cfg)
+        new_cfg["pin_salt_hex"] = salt_hex
+        new_cfg["pin_hash_hex"] = hash_hex
+        old_cfg = self.cfg
+        try:
+            self.cfg = new_cfg
+            self._save_config()
+        except OSError as exc:
+            self.cfg = old_cfg
+            print(f"warning: could not persist new parent PIN ({exc}); "
+                  "keeping the old PIN, will retry on the next heartbeat",
+                  file=sys.stderr)
+            return False
+        return True
 
     def is_parent(self) -> bool:
         return self.api.active_username().lower() in self.parent_usernames
@@ -265,6 +312,10 @@ class Agent:
             # If the server sent no settings (old Worker), keep last-known.
             if "settings" in resp:
                 self.apply_settings(resp.get("settings"))
+                # Same heartbeat also carries a changed parent PIN, if the
+                # panel set one. Old PIN stops working as soon as this
+                # applies; pool and lease are untouched.
+                self.apply_pin(resp.get("settings"))
             self.state.lease_id = resp.get("lease_id")
             self.state.lease_remaining_seconds = int(resp.get("lease_remaining_seconds", 0))
             # Server balance wins over the local estimate for the pool total;

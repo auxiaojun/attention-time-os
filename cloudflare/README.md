@@ -13,6 +13,7 @@ Free tier only. No secrets are committed in this folder.
 | `GET /parent/status` | parent token | Pool + per-device usage + whitelist + recent parent actions + username settings |
 | `GET /parent/settings` | parent token | Current username mapping (`charlie_username`, `parent_usernames`) |
 | `POST /parent/settings` | parent token | Change usernames: `{"charlie_username": "charlie", "parent_usernames": ["xiaojun"]}` (array or comma-separated string). Agent picks it up on its next heartbeat (~60 s), no reinstall; pool is NOT reset. |
+| `POST /parent/change-pin` | parent token | Change the parent PIN: `{"pin": "2222"}` (4–8 digits). The Worker hashes it (PBKDF2-HMAC-SHA256, 200_000 iterations, same as the agent's `core.hash_pin`) and stores only salt+hash in `pin_settings`. The agent picks it up on its next heartbeat (~60 s); the old PIN stops working then. The PIN itself is never stored, logged, or returned. |
 
 Rules enforced server-side (the agent cannot override them):
 - Pool day = America/New_York calendar date. Default base 90 min Mon–Fri, 180 min Sat–Sun.
@@ -31,6 +32,21 @@ wrangler d1 execute attention-time-os --file=./schema.sql
 wrangler deploy
 # note the printed URL, e.g. https://attention-time-os.<you>.workers.dev
 ```
+
+## Migrating a live database (PIN change added after first deploy)
+
+Databases created before PIN change have no `pin_settings` table. Apply it
+without wiping anything — `schema.sql` is all `CREATE TABLE IF NOT EXISTS`:
+
+```bash
+wrangler d1 execute attention-time-os --file=./schema.sql
+wrangler deploy   # redeploy the Worker so /parent/change-pin exists
+```
+
+Even without this step, `POST /parent/change-pin` still works: the Worker
+creates the table itself on first use (`savePin`), and reads return "no
+PIN set" (agent keeps its install-time PIN) until then. Run the migration
+anyway so a fresh `schema.sql` apply and the live DB stay identical.
 
 ## Create tokens (run once, keep the plaintext tokens only in the parent's password manager)
 
@@ -76,6 +92,12 @@ curl -s -X POST http://localhost:8787/heartbeat \
 curl -s -X POST http://localhost:8787/parent/add-time \
   -H "X-Parent-Token: <PARENT_TOKEN>" -H "Content-Type: application/json" \
   -d '{"delta_minutes":10,"reason":"test"}'
+# Change the parent PIN (4-8 digits; old PIN stops working on the next heartbeat):
+curl -s -X POST http://localhost:8787/parent/change-pin \
+  -H "X-Parent-Token: <PARENT_TOKEN>" -H "Content-Type: application/json" \
+  -d '{"pin":"2222"}'
+# Check the device now receives the new PIN hash (never shown in /parent/status):
+curl -s "http://localhost:8787/pool?device_id=win-charlie-laptop" -H "X-Device-Token: <DEVICE_TOKEN>"
 ```
 
 Expected: first `/pool` returns `remaining_seconds` 5400 (Mon–Fri) or 10800 (Sat–Sun); after the heartbeat with 60 s used it is 60 s lower and the response carries a `lease_id` with `lease_remaining_seconds` ≤ 1800; after `add-time` it is 600 s higher.

@@ -82,10 +82,28 @@ CREATE TABLE IF NOT EXISTS family_settings (
   updated_at      INTEGER NOT NULL
 );
 
+-- Parent PIN set from the panel (POST /parent/change-pin), NOT the
+-- install-time PIN (that one lives only in the Windows config.json).
+-- The PIN itself is never stored here — only its PBKDF2 salt+hash,
+-- computed by the Worker with the same parameters as the agent's
+-- core.hash_pin (PBKDF2-HMAC-SHA256, 200_000 iterations, 16-byte salt).
+-- The agent picks the new salt+hash up on its next heartbeat (~60 s).
+-- A row exists only after the parent changes the PIN in the panel;
+-- until then the agent keeps using the install-time PIN from config.json.
+-- The Worker also creates this table on first use (savePin), so a live
+-- database created before PIN change works without a manual migration —
+-- but running schema.sql once is still the supported migration path.
+CREATE TABLE IF NOT EXISTS pin_settings (
+  family_id       TEXT PRIMARY KEY,              -- e.g. 'family-1'
+  pin_salt_hex    TEXT NOT NULL,                 -- 32 hex chars (16 bytes)
+  pin_hash_hex    TEXT NOT NULL,                 -- 64 hex chars (32 bytes)
+  updated_at      INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS parent_actions (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   date          TEXT NOT NULL,
-  action        TEXT NOT NULL,                 -- 'add_time' | 'subtract_time' | 'lock' | 'unlock' | 'set_limit' | 'set_whitelist'
+  action        TEXT NOT NULL,                 -- 'add_time' | 'subtract_time' | 'lock' | 'unlock' | 'set_limit' | 'set_whitelist' | 'set_usernames' | 'change_pin'
   detail        TEXT,
   actor         TEXT NOT NULL DEFAULT 'parent',
   created_at    INTEGER NOT NULL
