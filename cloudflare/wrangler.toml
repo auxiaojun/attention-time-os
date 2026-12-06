@@ -1,0 +1,25 @@
+# Attention Time OS — Cloudflare Worker + D1
+# Phase 1 (Windows only). No secrets are committed here.
+# Deploy steps are in cloudflare/README.md. Fill in <...> placeholders
+# with YOUR OWN values at deploy time; never paste real tokens into this file.
+name = "attention-time-os"
+main = "src/index.ts"
+compatibility_date = "2026-12-06"
+
+# Worker route: set after first deploy, e.g.
+#   routes = [{ pattern = "ato.example.com", custom_domain = true }]
+# Leave unset for the default *.workers.dev URL in Phase 1.
+
+[[d1_databases]]
+binding = "DB"
+# Replace with the real D1 database id after `wrangler d1 create attention-time-os`
+database_name = "attention-time-os"
+database_id = "<YOUR_D1_DATABASE_ID>"
+
+[vars]
+# Defaults only. Admin-adjustable at runtime via the parent panel
+# (stored in D1 daily_pool, not here). These are fallbacks if no row exists.
+WEEKDAY_LIMIT_MINUTES = "90"
+WEEKEND_LIMIT_MINUTES = "180"
+LEASE_MINUTES = "30"
+HEARTBEAT_INTERVAL_SECONDS = "60"

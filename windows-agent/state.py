@@ -1,0 +1,117 @@
+"""Local state for the Windows agent: encrypted-at-rest on Windows.
+
+On Windows the state file is protected with DPAPI (CryptProtectData, user
+= SYSTEM when run as a service, so a standard user cannot decrypt it).
+Off Windows (dev/tests) it falls back to JSON + HMAC-SHA256 integrity —
+that fallback is NOT encryption and must never be used on a real machine;
+it exists only so the code imports and tests on Linux.
+
+Contents: today's date, base/adjustments/consumed seconds, lease id +
+remaining, warnings already fired, parent PIN salt+hash (PIN never stored).
+No tokens are stored in plaintext anywhere in this file: the device token
+is kept in config.json with NTFS ACLs (SYSTEM + Administrators only).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac as hmac_mod
+import json
+import os
+
+from core import DayState
+
+_STATE_KEY = b"attention-time-os-state-v1"
+
+
+def _dpapi_available() -> bool:
+    return os.name == "nt"
+
+
+def _dpapi_protect(data: bytes) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    blob_in = DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
+    blob_out = DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise OSError("CryptProtectData failed")
+    out = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    return out
+
+
+def _dpapi_unprotect(data: bytes) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    blob_in = DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
+    blob_out = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+        raise OSError("CryptUnprotectData failed")
+    out = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    return out
+
+
+def _fallback_protect(data: bytes) -> bytes:
+    # Dev-only: integrity, not confidentiality. The HMAC key is per-machine
+    # best effort (machine GUID is not available on Linux).
+    tag = hmac_mod.new(_STATE_KEY, data, hashlib.sha256).digest()
+    return base64.b64encode(tag + data)
+
+
+def _fallback_unprotect(blob: bytes) -> bytes:
+    raw = base64.b64decode(blob)
+    tag, data = raw[:32], raw[32:]
+    if not hmac_mod.compare_digest(tag, hmac_mod.new(_STATE_KEY, data, hashlib.sha256).digest()):
+        raise ValueError("state file integrity check failed (tampered or wrong machine)")
+    return data
+
+
+class StateStore:
+    def __init__(self, path: str):
+        self.path = path
+
+    def save(self, state: DayState) -> None:
+        payload = json.dumps({
+            "date": state.date, "base_seconds": state.base_seconds,
+            "adjustments_seconds": state.adjustments_seconds,
+            "consumed_seconds": state.consumed_seconds,
+            "lease_remaining_seconds": state.lease_remaining_seconds,
+            "lease_id": state.lease_id, "parent_locked": state.parent_locked,
+            "warnings_fired": list(state.warnings_fired),
+            "charlie_username": state.charlie_username,
+            "parent_usernames": list(state.parent_usernames),
+        }, sort_keys=True).encode()
+        blob = _dpapi_protect(payload) if _dpapi_available() else _fallback_protect(payload)
+        tmp = self.path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(blob)
+        os.replace(tmp, self.path)
+
+    def load(self) -> DayState | None:
+        if not os.path.exists(self.path):
+            return None
+        with open(self.path, "rb") as f:
+            blob = f.read()
+        payload = _dpapi_unprotect(blob) if _dpapi_available() else _fallback_unprotect(blob)
+        d = json.loads(payload)
+        return DayState(date=d["date"], base_seconds=d["base_seconds"],
+                        adjustments_seconds=d.get("adjustments_seconds", 0),
+                        consumed_seconds=d.get("consumed_seconds", 0),
+                        lease_remaining_seconds=d.get("lease_remaining_seconds", 0),
+                        lease_id=d.get("lease_id"), parent_locked=d.get("parent_locked", False),
+                        warnings_fired=tuple(d.get("warnings_fired", [])),
+                        charlie_username=d.get("charlie_username", "charlie"),
+                        parent_usernames=tuple(d.get("parent_usernames", [])))

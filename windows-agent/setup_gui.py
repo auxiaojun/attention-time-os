@@ -1,0 +1,489 @@
+"""Attention Time OS — Windows GUI installer (Phase 1).
+
+Built as AttentionTimeSetup.exe (PyInstaller, --windowed) so a parent with
+no Python knowledge can double-click it, answer the prompts, and end up
+with the SYSTEM service installed. No manual PowerShell, no pip, no NSSM
+install step: the agent + overlay + NSSM binaries are bundled inside this
+exe by the build workflow (see .github/workflows/build-windows.yml) and
+extracted to the install dir at install time.
+
+Prompts (all entered at install time — nothing real is embedded):
+  1. Charlie's Windows username — INITIAL value only; change it later in
+     the parent panel ("账号设置"), no reinstall, takes effect in ~60 s.
+  2. Parent admin username — INITIAL value only (same: editable in the
+     panel, supports up to 4 super-admin usernames, comma-separated).
+  3. Worker URL (Cloudflare Worker, e.g. https://attention-time-os.<you>.workers.dev)
+  4. Device token (from the Cloudflare setup step; masked)
+  5. Parent PIN, 4-8 digits (masked; stored only as salt + PBKDF2 hash)
+
+What install does:
+  1. Refuses if not run as Administrator (offers to relaunch elevated).
+  2. Refuses if Charlie is in the Administrators group.
+  3. Copies AttentionTimeAgent.exe + AttentionTimeOverlay.exe + nssm.exe
+     to C:\\Program Files\\AttentionTimeOS (default, changeable).
+  4. Writes config.json, ACL'd to SYSTEM + Administrators only.
+  5. Installs service 'AttentionTimeOS' via bundled NSSM (SYSTEM), or —
+     if NSSM is unavailable — a Scheduled Task as SYSTEM (fallback).
+  6. Creates logon task 'AttentionTimeOS-Overlay' (runs in each user session).
+  7. Starts the service and verifies it is RUNNING.
+
+Uninstall: the same exe, Uninstall button (stops/removes service + tasks,
+optionally deletes config/state). No secrets are ever written to the log.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import queue
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core import hash_pin  # noqa: E402  (bundled by PyInstaller)
+
+VERSION = "0.1-windows"
+DEFAULT_INSTALL_DIR = r"C:\Program Files\AttentionTimeOS"
+SERVICE_NAME = "AttentionTimeOS"
+OVERLAY_TASK = "AttentionTimeOS-Overlay"
+NSSM_URL_FALLBACK = "https://nssm.cc/release/nssm-2.24.zip"
+
+
+def base_dir() -> str:
+    """Directory holding this exe/script (frozen: next to the .exe)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def bundle_dir() -> str:
+    """Directory holding files bundled inside the PyInstaller exe."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS")
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def bundled(name: str) -> str | None:
+    """Path to a file bundled with this exe, or next to the script in dev."""
+    for d in (bundle_dir(), base_dir()):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def is_admin() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin() -> None:
+    """Re-run this program elevated (UAC prompt) and exit this copy."""
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = " ".join(f'"{a}"' for a in sys.argv[1:])
+    else:
+        exe = sys.executable
+        params = '"%s" %s' % (os.path.abspath(__file__),
+                              " ".join(f'"{a}"' for a in sys.argv[1:]))
+    ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+
+
+def run(cmd, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="utf-8", errors="ignore", timeout=120, **kw)
+
+
+def run_ps(script: str) -> subprocess.CompletedProcess:
+    return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-Command", script])
+
+
+def user_is_admin(username: str) -> bool:
+    """True if username is a member of the local Administrators group."""
+    r = run(["net", "localgroup", "Administrators"])
+    if r.returncode != 0:
+        raise RuntimeError("could not read the Administrators group "
+                           f"(net localgroup failed: {r.stderr.strip()})")
+    want = username.strip().lower()
+    for line in (r.stdout or "").splitlines():
+        if line.strip().lower() == want:
+            return True
+    return False
+
+
+def service_exists() -> bool:
+    r = run(["sc", "query", SERVICE_NAME])
+    return r.returncode == 0
+
+
+def service_running() -> bool:
+    r = run(["sc", "query", SERVICE_NAME])
+    return "RUNNING" in (r.stdout or "")
+
+
+class Installer:
+    def __init__(self, install_dir: str, log):
+        self.dir = install_dir
+        self.log = log
+
+    # -- helpers ------------------------------------------------------
+    def _icacls(self, path: str, spec: str) -> None:
+        r = run(["icacls", path, "/inheritance:r", "/grant:r", spec])
+        if r.returncode != 0:
+            raise RuntimeError(f"icacls failed on {path}: {r.stderr.strip()}")
+
+    # -- install ------------------------------------------------------
+    def install(self, charlie: str, parent: str, worker_url: str,
+                device_token: str, pin: str, device_id: str) -> None:
+        self.log("Checking: is Charlie an administrator? ...")
+        if user_is_admin(charlie):
+            raise RuntimeError(
+                f"STOP: '{charlie}' is in the Administrators group. Remove "
+                "Charlie from Administrators (Computer Management > Local "
+                "Users and Groups) and re-run this installer. A standard-user "
+                "Charlie cannot stop the service; an admin Charlie can.")
+        self.log(f"OK: {charlie} is not an administrator.")
+
+        agent_src = bundled("AttentionTimeAgent.exe")
+        overlay_src = bundled("AttentionTimeOverlay.exe")
+        nssm_src = bundled("nssm.exe")
+        missing = [n for n, p in (("AttentionTimeAgent.exe", agent_src),
+                                  ("AttentionTimeOverlay.exe", overlay_src))
+                   if p is None]
+        if missing:
+            raise RuntimeError(
+                "Bundled files missing from this installer: "
+                + ", ".join(missing) + ". Re-download AttentionTimeSetup.exe.")
+        if nssm_src is None:
+            self.log("Note: bundled nssm.exe not found; will fall back to a "
+                     "Scheduled Task as SYSTEM if needed.")
+
+        self.log(f"Copying files to {self.dir} ...")
+        os.makedirs(self.dir, exist_ok=True)
+        agent_exe = os.path.join(self.dir, "AttentionTimeAgent.exe")
+        overlay_exe = os.path.join(self.dir, "AttentionTimeOverlay.exe")
+        shutil.copy2(agent_src, agent_exe)
+        shutil.copy2(overlay_src, overlay_exe)
+        nssm_exe = None
+        if nssm_src:
+            nssm_exe = os.path.join(self.dir, "nssm.exe")
+            shutil.copy2(nssm_src, nssm_exe)
+
+        self.log("Writing config.json (SYSTEM + Administrators only) ...")
+        salt = secrets.token_bytes(16)
+        config = {
+            "worker_url": worker_url.strip(),
+            "device_id": device_id.strip() or "win-charlie-laptop",
+            "device_token": device_token,
+            "charlie_username": charlie.strip(),
+            "parent_admin_username": parent.strip(),
+            "pin_salt_hex": salt.hex(),
+            "pin_hash_hex": hash_pin(pin, salt),
+        }
+        cfg_path = os.path.join(self.dir, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+        self._icacls(cfg_path, "SYSTEM:(F)")
+        self._icacls(cfg_path, "Administrators:(F)")
+        # Install dir: SYSTEM + Admins full, Users read+execute (for overlay).
+        for spec in ("SYSTEM:(F)", "Administrators:(F)", "Users:(RX)"):
+            self._icacls(self.dir, spec)
+
+        self.log("Installing the service ...")
+        installed_as_service = False
+        if nssm_exe:
+            r = run([nssm_exe, "install", SERVICE_NAME, agent_exe, "--no-ui"])
+            if r.returncode == 0:
+                run([nssm_exe, "set", SERVICE_NAME, "AppDirectory", self.dir])
+                run([nssm_exe, "set", SERVICE_NAME, "Start", "SERVICE_AUTO_START"])
+                run([nssm_exe, "set", SERVICE_NAME, "ObjectName", r"NT AUTHORITY\SYSTEM"])
+                r = run([nssm_exe, "start", SERVICE_NAME])
+                installed_as_service = r.returncode == 0
+                if not installed_as_service:
+                    self.log(f"WARNING: nssm start failed ({r.stderr.strip()}); "
+                             "falling back to a Scheduled Task.")
+        if not installed_as_service:
+            ps = (
+                "$A = New-ScheduledTaskAction -Execute "
+                f"'{agent_exe}' -Argument '--no-ui'; "
+                "$T = New-ScheduledTaskTrigger -AtStartup; "
+                "$P = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' "
+                "-LogonType ServiceAccount -RunLevel Highest; "
+                f"Register-ScheduledTask -TaskName '{SERVICE_NAME}' -Action $A "
+                "-Trigger $T -Principal $P -Force | Out-Null; "
+                f"Start-ScheduledTask -TaskName '{SERVICE_NAME}'"
+            )
+            r = run_ps(ps)
+            if r.returncode != 0:
+                raise RuntimeError("could not install service or scheduled "
+                                   f"task: {r.stderr.strip()}")
+            self.log("OK: Scheduled Task 'AttentionTimeOS' created (SYSTEM, at startup).")
+
+        self.log("Creating the overlay logon task ...")
+        ps = (
+            "$A = New-ScheduledTaskAction -Execute "
+            f"'{overlay_exe}'; "
+            "$T = New-ScheduledTaskTrigger -AtLogOn; "
+            "$P = New-ScheduledTaskPrincipal -GroupId 'Users' -RunLevel Limited; "
+            f"Register-ScheduledTask -TaskName '{OVERLAY_TASK}' -Action $A "
+            "-Trigger $T -Principal $P -Force | Out-Null"
+        )
+        r = run_ps(ps)
+        if r.returncode != 0:
+            self.log(f"WARNING: overlay task creation failed ({r.stderr.strip()}); "
+                     "the countdown will not appear at logon until this is fixed.")
+        else:
+            self.log("OK: overlay task created (runs at logon in the user session).")
+
+        import time
+        time.sleep(3)
+        if not service_running():
+            # Service may be a Scheduled Task instead — check the task state.
+            r = run(["schtasks", "/query", "/tn", SERVICE_NAME])
+            if r.returncode != 0 or "Running" not in r.stdout:
+                raise RuntimeError(
+                    "The agent does not appear to be running. Check the log "
+                    "above; the service/task may have failed to start "
+                    "(e.g. bad Worker URL or missing config).")
+        self.log("OK: agent is running as SYSTEM.")
+
+    # -- uninstall ----------------------------------------------------
+    def uninstall(self, delete_data: bool) -> None:
+        self.log("Stopping the service ...")
+        nssm_exe = os.path.join(self.dir, "nssm.exe")
+        if os.path.isfile(nssm_exe):
+            run([nssm_exe, "stop", SERVICE_NAME])
+            run([nssm_exe, "remove", SERVICE_NAME, "confirm"])
+        else:
+            run(["sc", "stop", SERVICE_NAME])
+            run(["sc", "delete", SERVICE_NAME])
+        run(["schtasks", "/delete", "/tn", SERVICE_NAME, "/f"])
+        run(["schtasks", "/delete", "/tn", OVERLAY_TASK, "/f"])
+        run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
+        run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
+        if delete_data:
+            for name in ("config.json", "state.bin"):
+                p = os.path.join(self.dir, name)
+                if os.path.exists(p):
+                    os.remove(p)
+            self.log("Deleted local config + state. Server history in D1 is untouched.")
+        self.log("Uninstalled. Reboot once to clear any in-memory lock state.")
+
+
+# ---------------------------------------------------------------- GUI
+class SetupApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title(f"Attention Time OS — Windows installer ({VERSION})")
+        root.geometry("620x640")
+        self.q: queue.Queue[str] = queue.Queue()
+        self.worker: threading.Thread | None = None
+
+        frm = ttk.Frame(root, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="Attention Time OS — Windows 安装",
+                  font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 4))
+        ttk.Label(frm, text="请用管理员身份运行。安装后查理的电脑按每天额度计时，"
+                            "到点自动锁屏；只有家长 PIN 才能解开。",
+                  wraplength=580, justify="left").pack(anchor="w", pady=(0, 4))
+        ttk.Label(frm, text="用户名只是初始值：以后改名不用重装，在家长面板“账号设置”里改，"
+                            "约 60 秒内生效（下次同步时），当天的剩余额度不会清零。",
+                  wraplength=580, justify="left",
+                  foreground="grey").pack(anchor="w", pady=(0, 10))
+
+        self.entries: dict[str, ttk.Entry] = {}
+        fields = [
+            ("charlie", "查理的 Windows 用户名（初始值，可在面板里改）", "例如 charlie"),
+            ("parent", "家长管理员用户名（初始值，可在面板里改）", "例如 xiaojun"),
+            ("worker_url", "Worker 网址", "https://attention-time-os.<你的子域>.workers.dev"),
+            ("device_id", "设备 ID", "win-charlie-laptop"),
+            ("device_token", "设备 Token（Cloudflare 设置步骤里给的）", "粘贴后不显示"),
+            ("pin", "家长 PIN（4–8 位数字，只有家长知道）", "4–8 位数字"),
+        ]
+        for key, label, hint in fields:
+            ttk.Label(frm, text=label).pack(anchor="w")
+            e = ttk.Entry(frm, width=70,
+                          show="•" if key in ("device_token", "pin") else "")
+            e.insert(0, hint if key in ("worker_url", "device_id") else "")
+            if key in ("worker_url", "device_id"):
+                e.config(foreground="grey")
+                e.bind("<FocusIn>", lambda ev, w=e: self._clear_hint(w))
+            e.pack(anchor="w", pady=(0, 8))
+            self.entries[key] = e
+
+        ttk.Label(frm, text="安装位置").pack(anchor="w")
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=(0, 8))
+        self.dir_entry = ttk.Entry(row, width=56)
+        self.dir_entry.insert(0, DEFAULT_INSTALL_DIR)
+        self.dir_entry.pack(side="left")
+        ttk.Button(row, text="浏览…", command=self._browse).pack(side="left", padx=6)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=6)
+        self.install_btn = ttk.Button(btns, text="安装", command=self._on_install)
+        self.install_btn.pack(side="left", padx=(0, 8))
+        self.uninstall_btn = ttk.Button(btns, text="卸载", command=self._on_uninstall)
+        self.uninstall_btn.pack(side="left", padx=(0, 8))
+        self.delete_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(btns, text="卸载时同时删除本地配置",
+                        variable=self.delete_var).pack(side="left")
+
+        self.log_box = scrolledtext.ScrolledText(frm, height=14, state="disabled",
+                                                 font=("Consolas", 9))
+        self.log_box.pack(fill="both", expand=True, pady=(6, 0))
+        self._log(f"Attention Time OS installer {VERSION}.")
+        if not is_admin():
+            self._log("注意：当前不是管理员身份。点“安装”时会先请求提权。")
+        self._pump()
+
+    def _clear_hint(self, widget):
+        if widget.cget("foreground") == "grey":
+            widget.delete(0, "end")
+            widget.config(foreground="black")
+
+    def _browse(self):
+        d = filedialog.askdirectory(initialdir=self.dir_entry.get())
+        if d:
+            self.dir_entry.delete(0, "end")
+            self.dir_entry.insert(0, d)
+
+    def _log(self, msg: str) -> None:
+        self.q.put(msg)
+
+    def _pump(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                self.log_box.config(state="normal")
+                self.log_box.insert("end", msg + "\n")
+                self.log_box.see("end")
+                self.log_box.config(state="disabled")
+        except queue.Empty:
+            pass
+        self.root.after(150, self._pump)
+
+    def _set_busy(self, busy: bool):
+        state = "disabled" if busy else "normal"
+        self.install_btn.config(state=state)
+        self.uninstall_btn.config(state=state)
+
+    def _on_install(self):
+        if not is_admin():
+            if messagebox.askyesno("需要管理员权限",
+                                   "安装需要管理员权限。现在提权重新打开吗？"):
+                relaunch_as_admin()
+                self.root.destroy()
+            return
+        vals = {k: e.get().strip() for k, e in self.entries.items()}
+        if vals["worker_url"].startswith("https://attention-time-os.<"):
+            vals["worker_url"] = ""
+        if vals["device_id"] == "win-charlie-laptop" and \
+                self.entries["device_id"].cget("foreground") == "grey":
+            vals["device_id"] = "win-charlie-laptop"
+        errors = []
+        if not vals["charlie"]:
+            errors.append("请填写查理的 Windows 用户名。")
+        if not vals["parent"]:
+            errors.append("请填写家长管理员用户名。")
+        if not vals["worker_url"].startswith("https://"):
+            errors.append("Worker 网址不对：要以 https:// 开头。")
+        if not vals["device_token"]:
+            errors.append("请填写设备 Token（Cloudflare 设置步骤里给的）。")
+        pin = vals["pin"]
+        if not (pin.isdigit() and 4 <= len(pin) <= 8):
+            errors.append("家长 PIN 必须是 4–8 位数字。")
+        if errors:
+            messagebox.showerror("请先补齐", "\n".join(errors))
+            return
+        self._set_busy(True)
+        self._log("开始安装…（中途不要关闭窗口）")
+        inst = Installer(self.dir_entry.get().strip() or DEFAULT_INSTALL_DIR,
+                         self._log)
+
+        def work():
+            try:
+                inst.install(vals["charlie"], vals["parent"], vals["worker_url"],
+                             vals["device_token"], pin, vals["device_id"])
+                self._log("")
+                self._log("安装完成！请按 TESTING.md 的清单验证：")
+                self._log("  1. 用查理账号登录，右下角应出现倒计时。")
+                self.log_box.after(0, lambda: messagebox.showinfo(
+                    "安装完成",
+                    "安装完成。\n\n下一步：用查理账号登录，确认右下角出现倒计时，"
+                    "再按 TESTING.md 的清单验证锁屏 / 熄屏听书 / 外接显示器。"))
+            except Exception as exc:  # noqa: BLE001 — show in plain language
+                self._log(f"安装失败：{exc}")
+                self.log_box.after(0, lambda e=exc: messagebox.showerror(
+                    "安装失败", f"安装失败：\n\n{e}\n\n请把上面日志里的红字发给家长看。"))
+            finally:
+                self.log_box.after(0, lambda: self._set_busy(False))
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def _on_uninstall(self):
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "卸载也要用管理员身份运行。")
+            return
+        if not messagebox.askyesno("确认卸载",
+                                   "要卸载 Attention Time OS 吗？\n"
+                                   "服务和定时任务会被删除。"):
+            return
+        self._set_busy(True)
+        inst = Installer(self.dir_entry.get().strip() or DEFAULT_INSTALL_DIR,
+                         self._log)
+
+        def work():
+            try:
+                inst.uninstall(self.delete_var.get())
+                self.log_box.after(0, lambda: messagebox.showinfo("已卸载", "已卸载。"))
+            except Exception as exc:  # noqa: BLE001
+                self.log_box.after(0, lambda e=exc: messagebox.showerror(
+                    "卸载失败", str(e)))
+            finally:
+                self.log_box.after(0, lambda: self._set_busy(False))
+
+        threading.Thread(target=work, daemon=True).start()
+
+
+def self_test() -> int:
+    """Headless smoke test used by the build workflow: no window is opened."""
+    import secrets as _secrets
+    from core import base_limit_seconds, hash_pin, verify_pin
+    assert base_limit_seconds() in (90 * 60, 180 * 60), "pool math broken"
+    salt = _secrets.token_bytes(16)
+    assert verify_pin("123456", salt.hex(), hash_pin("123456", salt))
+    for name in ("AttentionTimeAgent.exe", "AttentionTimeOverlay.exe", "nssm.exe"):
+        p = bundled(name)
+        assert p is not None and os.path.getsize(p) > 100_000, f"bundled {name} missing"
+    print("self-test OK: core + bundled exes present")
+    return 0
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        return self_test()
+    if os.name != "nt":
+        print("AttentionTimeSetup.exe runs on Windows only.", file=sys.stderr)
+        return 1
+    root = tk.Tk()
+    SetupApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attention Time OS — 家长面板</title>
+<script src="./config.js"></script>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:720px;margin:0 auto;padding:16px;color:#111827}
+  h1{font-size:22px} h2{font-size:16px;margin-top:28px}
+  .card{border:1px solid #d1d5db;border-radius:10px;padding:16px;margin:12px 0}
+  .big{font-size:40px;font-weight:700}
+  .muted{color:#6b7280;font-size:13px}
+  input,select,button{font-size:15px;padding:8px 10px;margin:4px 4px 4px 0;border:1px solid #d1d5db;border-radius:6px}
+  button{background:#2563eb;color:#fff;border:none;cursor:pointer}
+  button.danger{background:#dc2626} button.ghost{background:#fff;color:#111827;border:1px solid #d1d5db}
+  table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid #e5e7eb;padding:6px 4px;text-align:left;font-size:14px}
+  #loginErr{color:#dc2626}
+</style>
+</head>
+<body>
+<h1>Attention Time OS — 家长面板</h1>
+<p class="muted">Windows Phase 1 · 共享池：周一到周五 90 分钟，周六周日 180 分钟（美东午夜重置）</p>
+
+<section id="login" class="card">
+  <h2>登录</h2>
+  <p id="backendNotice" class="muted" hidden>后端还没部署，登录会失败 — 先按 cloudflare/README.md 部署 Worker，拿到 Worker 地址填进面板的 config.js 再重新部署面板。</p>
+  <label>用户名<br><input id="username" size="52" value="parent" readonly></label><br>
+  <label>密码<br><input id="parentPassword" type="password" size="52" autocomplete="current-password" placeholder="部署 Worker 时创建的家长密码"></label><br>
+  <button id="loginBtn">登录</button>
+  <span id="loginErr"></span>
+  <p class="muted">用户名固定是 parent。密码只存在本次会话（sessionStorage），关闭标签页即清除，不会写进任何文件。</p>
+</section>
+
+<section id="panel" hidden>
+  <div class="card">
+    <div>今日剩余（<span id="poolDate"></span>）</div>
+    <div class="big" id="remaining">--:--</div>
+    <div class="muted" id="poolDetail"></div>
+    <div id="lockState"></div>
+  </div>
+
+  <div class="card">
+    <h2>账号设置</h2>
+    <p class="muted">用户名会变也不用重装：在这里改，电脑约 60 秒内生效（下次同步时），当天的剩余额度不会清零。查理用户名改了之后，旧用户名不再计时，新用户名开始计时。</p>
+    <label>查理用户名<br><input id="charlieUsername" size="52" placeholder="例如 charlie"></label><br>
+    <label>超级管理员用户名（可填多个，用英文逗号隔开）<br><input id="parentUsernames" size="52" placeholder="例如 xiaojun, hui"></label><br>
+    <button id="saveSettingsBtn">保存账号设置</button>
+    <span id="settingsMsg" class="muted"></span>
+  </div>
+
+  <div class="card">
+    <h2>加 / 减时间</h2>
+    <input id="deltaMin" type="number" value="10" min="-180" max="180" step="5"> 分钟
+    <input id="deltaReason" placeholder="原因（可选）" size="24">
+    <button id="addTimeBtn">应用</button>
+    <button id="lockBtn" class="danger">立即锁定</button>
+    <button id="unlockBtn" class="ghost">解除锁定</button>
+  </div>
+
+  <div class="card">
+    <h2>今日各设备用量</h2>
+    <table><thead><tr><th>设备</th><th>平台</th><th>已用</th><th>最后在线</th></tr></thead>
+    <tbody id="devicesBody"></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>每日限额（分钟）</h2>
+    <p class="muted">限额存在 D1 的 daily_pool.base_minutes 里。本面板 Phase 1 只改今天；要改默认的 90 / 180，请在 wrangler.toml 的 WEEKDAY / WEEKEND_LIMIT_MINUTES 里改并重新部署。</p>
+    <label>今天限额 <input id="limitMin" type="number" min="0" max="600" step="5"></label>
+    <button id="limitBtn">设为今天限额</button>
+    <span class="muted">（实现为一次加/减时间的调整，见下方记录）</span>
+  </div>
+
+  <div class="card">
+    <h2>熄屏白名单（Windows）</h2>
+    <p class="muted">只有熄屏时跑这些 App 才算 0 分钟；亮屏听仍然扣时。列表按设备分别设置。</p>
+    <table><thead><tr><th>设备</th><th>App</th><th>说明</th></tr></thead>
+    <tbody id="whitelistBody"></tbody></table>
+    <p class="muted">Phase 1 白名单在部署时用 SQL 写入 D1（见 cloudflare/README.md）；面板内编辑是 Phase 1.1。当前预填：win-charlie-laptop — LX Music（听歌）。</p>
+  </div>
+
+  <div class="card">
+    <h2>最近家长操作</h2>
+    <table><tbody id="actionsBody"></tbody></table>
+    <button id="refreshBtn" class="ghost">刷新</button>
+    <button id="logoutBtn" class="ghost">退出登录</button>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60;
+  return h ? `${h}:${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}`; };
+let base = (window.ATO_CONFIG && window.ATO_CONFIG.workerUrl || '').trim().replace(/\/$/, '');
+let token = '';
+const BACKEND_NOT_DEPLOYED = '后端还没部署，登录会失败 — 先按 cloudflare/README.md 部署 Worker，拿到 Worker 地址填进面板的 config.js 再重新部署面板。';
+if (!base) { const n = document.getElementById('backendNotice'); if (n) n.hidden = false; }
+
+async function api(path, opts={}) {
+  const res = await fetch(base + path, { ...opts, headers: { 'X-Parent-Token': token, 'Content-Type': 'application/json', ...(opts.headers||{}) } });
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+async function refresh() {
+  const d = await api('/parent/status');
+  $('poolDate').textContent = d.pool.date;
+  $('remaining').textContent = fmt(d.pool.remaining_seconds);
+  $('poolDetail').textContent = `基础 ${d.pool.base_seconds/60} 分钟 · 调整 ${d.pool.adjustments_seconds/60} 分钟 · 已用 ${d.pool.consumed_seconds/60} 分钟`;
+  $('lockState').textContent = d.pool.locked ? '状态：家长已强制锁定' : '状态：正常';
+  if (d.settings) {
+    if (d.settings.charlie_username) $('charlieUsername').value = d.settings.charlie_username;
+    if (Array.isArray(d.settings.parent_usernames)) $('parentUsernames').value = d.settings.parent_usernames.join(', ');
+  }
+  const usedById = Object.fromEntries((d.per_device||[]).map(x => [x.device_id, x.s]));
+  $('devicesBody').innerHTML = (d.devices||[]).map(x =>
+    `<tr><td>${x.label || x.device_id}</td><td>${x.platform}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="4">暂无设备</td></tr>';
+  $('whitelistBody').innerHTML = (d.whitelist||[]).map(x =>
+    `<tr><td>${x.device_id}</td><td>${x.app_label || x.app_id}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
+  $('actionsBody').innerHTML = (d.recent_actions||[]).map(x =>
+    `<tr><td>${x.action}</td><td>${x.detail||''}</td><td>${new Date(x.created_at*1000).toLocaleTimeString()}</td></tr>`).join('') || '<tr><td>无记录</td></tr>';
+}
+$('loginBtn').onclick = async () => {
+  const username = $('username').value.trim();
+  token = $('parentPassword').value.trim();
+  if (username !== 'parent') { $('loginErr').textContent = '用户名固定是 parent。'; return; }
+  if (!token) { $('loginErr').textContent = '请输入密码。'; return; }
+  if (!base) { $('loginErr').textContent = BACKEND_NOT_DEPLOYED; return; }
+  sessionStorage.setItem('ato-token', token);
+  try { await refresh(); $('login').hidden = true; $('panel').hidden = false; $('loginErr').textContent = ''; }
+  catch (e) {
+    // Network / fetch failure means the Worker is unreachable (usually: not deployed yet).
+    if (e instanceof TypeError || /Failed to fetch|NetworkError|Load failed/i.test(e.message)) {
+      $('loginErr').textContent = BACKEND_NOT_DEPLOYED;
+    } else if (/401|403|unauthorized/i.test(e.message)) {
+      $('loginErr').textContent = '密码不对，请检查部署 Worker 时创建的家长密码。';
+    } else {
+      $('loginErr').textContent = '登录失败：' + e.message;
+    }
+  }
+};
+$('saveSettingsBtn').onclick = async () => {
+  const msg = $('settingsMsg');
+  const charlie = $('charlieUsername').value.trim();
+  const parents = $('parentUsernames').value.split(',').map(s => s.trim()).filter(Boolean);
+  if (!charlie) { msg.textContent = '请填写查理用户名。'; return; }
+  if (!parents.length) { msg.textContent = '请至少填一个超级管理员用户名。'; return; }
+  msg.textContent = '保存中…';
+  try {
+    await api('/parent/settings', { method: 'POST', body: JSON.stringify({ charlie_username: charlie, parent_usernames: parents }) });
+    msg.textContent = '已保存。电脑约 60 秒内生效，不用重装，剩余额度不变。';
+    await refresh();
+  } catch (e) { msg.textContent = '保存失败：' + e.message; }
+};
+$('refreshBtn').onclick = () => refresh().catch(e => alert(e.message));
+$('logoutBtn').onclick = () => { sessionStorage.clear(); location.reload(); };
+$('addTimeBtn').onclick = async () => {
+  try { await api('/parent/add-time', { method: 'POST', body: JSON.stringify({ delta_minutes: Number($('deltaMin').value), reason: $('deltaReason').value }) }); await refresh(); }
+  catch (e) { alert(e.message); }
+};
+$('lockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: true }) }); await refresh(); } catch (e) { alert(e.message); } };
+$('unlockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: false }) }); await refresh(); } catch (e) { alert(e.message); } };
+$('limitBtn').onclick = async () => {
+  // Phase 1: "set today's limit" = one adjustment bringing base+adjustments to the target.
+  try {
+    const d = await api('/parent/status');
+    const target = Number($('limitMin').value) * 60;
+    const deltaMin = Math.round((target - d.pool.base_seconds - d.pool.adjustments_seconds) / 60);
+    if (!deltaMin) return;
+    await api('/parent/add-time', { method: 'POST', body: JSON.stringify({ delta_minutes: deltaMin, reason: 'set today limit to ' + $('limitMin').value + ' min' }) });
+    await refresh();
+  } catch (e) { alert(e.message); }
+};
+// Restore session on reload (password only, kept in sessionStorage).
+(() => { const t = sessionStorage.getItem('ato-token');
+  if (base && t) { $('parentPassword').value = t; $('loginBtn').click(); } })();
+</script>
+</body>
+</html>

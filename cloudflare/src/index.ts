@@ -1,0 +1,342 @@
+// Attention Time OS — Cloudflare Worker (Phase 1: Windows)
+// Shared daily pool + per-device leases + parent actions. D1-backed.
+// Auth: parent token -> X-Parent-Token header (sha256 compared to families.parent_token_hash)
+//       device token -> X-Device-Token header (sha256 compared to devices.device_token_hash)
+// No token is ever logged or committed. Set tokens with the setup script
+// (see cloudflare/README.md) — they are stored hashed in D1 only.
+//
+// Time rules (confirmed 2026-12-06):
+// - Pool day is America/New_York calendar date, reset at midnight NY time.
+// - Default base: Mon-Fri 90 min, Sat-Sun 180 min (admin-adjustable in D1).
+// - A device may only spend while holding a lease; lease size is 30 min
+//   (LEASE_MINUTES) or the remaining pool, whichever is smaller.
+// - Heartbeat renews the lease every 60 s while online and reports usage;
+//   usage is the single source of truth for the shared balance.
+// - The server NEVER trusts the device's wall clock for billing:
+//   it uses its own clock for expiry, and the device reports monotonic ms
+//   (GetTickCount64) only as an audit field.
+
+export interface Env {
+  DB: D1Database;
+  WEEKDAY_LIMIT_MINUTES?: string;
+  WEEKEND_LIMIT_MINUTES?: string;
+  LEASE_MINUTES?: string;
+  HEARTBEAT_INTERVAL_SECONDS?: string;
+}
+
+const NY = "America/New_York";
+
+function todayNY(now = new Date()): string {
+  // en-CA gives YYYY-MM-DD.
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: NY, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+}
+
+function isWeekendNY(now = new Date()): boolean {
+  const dow = new Intl.DateTimeFormat("en-US", { timeZone: NY, weekday: "short" }).format(now);
+  return dow === "Sat" || dow === "Sun";
+}
+
+async function sha256Hex(s: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status, headers: { "content-type": "application/json" },
+  });
+}
+function err(message: string, status = 400): Response {
+  return json({ ok: false, error: message }, status);
+}
+
+async function requireParent(env: Env, req: Request): Promise<boolean> {
+  const token = req.headers.get("X-Parent-Token");
+  if (!token) return false;
+  const row = await env.DB.prepare(
+    "SELECT 1 FROM families WHERE parent_token_hash = ? LIMIT 1",
+  ).bind(await sha256Hex(token)).first();
+  return row !== null;
+}
+
+async function requireDevice(env: Env, req: Request, deviceId: string): Promise<boolean> {
+  const token = req.headers.get("X-Device-Token");
+  if (!token || !deviceId) return false;
+  const row = await env.DB.prepare(
+    "SELECT 1 FROM devices WHERE device_id = ? AND device_token_hash = ? LIMIT 1",
+  ).bind(deviceId, await sha256Hex(token)).first();
+  return row !== null;
+}
+
+// ---- Configurable usernames ----
+// Usernames are NOT fixed at install time: the installer only supplies
+// initial values. The parent panel edits family_settings, and the agent
+// picks the new mapping up on its next heartbeat (~60 s, no reinstall).
+// The shared pool is family-level, so a username change never resets it.
+interface UsernameSettings {
+  charlie_username: string;
+  parent_usernames: string[];
+}
+
+const USERNAME_RE = /^[^\/\\:\*\?"<>\|\x00-\x1F]{1,64}$/;
+
+function normalizeUsername(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return USERNAME_RE.test(s) ? s : null;
+}
+
+function parseParentUsernames(v: unknown): string[] | null {
+  // Accept a JSON array or a comma-separated string (panel sends an array;
+  // the comma form is accepted so a curl/SQL user is not locked out).
+  let raw: unknown[] | null = null;
+  if (Array.isArray(v)) raw = v;
+  else if (typeof v === "string") raw = v.split(",");
+  else return null;
+  if (raw.length === 0 || raw.length > 4) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const n = normalizeUsername(item);
+    if (n === null) return null;
+    const key = n.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(n); }
+  }
+  if (out.length === 0) return null;
+  return out;
+}
+
+async function getSettings(env: Env): Promise<UsernameSettings> {
+  const row = await env.DB.prepare(
+    "SELECT charlie_username, parent_usernames FROM family_settings WHERE family_id = 'family-1'",
+  ).first<{ charlie_username: string; parent_usernames: string }>();
+  if (!row) return { charlie_username: "charlie", parent_usernames: [] };
+  let parents: string[] = [];
+  try {
+    const parsed = JSON.parse(row.parent_usernames ?? "[]");
+    if (Array.isArray(parsed)) parents = parsed.filter((x): x is string => typeof x === "string");
+  } catch { parents = []; }
+  return { charlie_username: row.charlie_username || "charlie", parent_usernames: parents };
+}
+
+async function saveSettings(env: Env, s: UsernameSettings, nowSec: number): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO family_settings (family_id, charlie_username, parent_usernames, updated_at) VALUES ('family-1', ?, ?, ?) " +
+    "ON CONFLICT(family_id) DO UPDATE SET charlie_username = excluded.charlie_username, parent_usernames = excluded.parent_usernames, updated_at = excluded.updated_at",
+  ).bind(s.charlie_username, JSON.stringify(s.parent_usernames), nowSec).run();
+}
+
+function baseMinutes(env: Env, date: string, now = new Date()): number {
+  const weekend = isWeekendNY(now);
+  const fallback = weekend
+    ? Number(env.WEEKEND_LIMIT_MINUTES ?? 180)
+    : Number(env.WEEKDAY_LIMIT_MINUTES ?? 90);
+  return fallback;
+}
+
+async function ensurePoolRow(env: Env, date: string, now = new Date()): Promise<void> {
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO daily_pool (date, base_minutes, locked, created_at) VALUES (?, ?, 0, ?)",
+  ).bind(date, baseMinutes(env, date, now), Math.floor(now.getTime() / 1000)).run();
+}
+
+interface PoolState {
+  date: string;
+  base_seconds: number;
+  adjustments_seconds: number;
+  consumed_seconds: number;
+  remaining_seconds: number;
+  locked: boolean;
+}
+
+async function poolState(env: Env, date: string): Promise<PoolState> {
+  await ensurePoolRow(env, date);
+  const pool = await env.DB.prepare(
+    "SELECT base_minutes, locked FROM daily_pool WHERE date = ?",
+  ).bind(date).first<{ base_minutes: number; locked: number }>();
+  const adj = await env.DB.prepare(
+    "SELECT COALESCE(SUM(delta_seconds), 0) AS s FROM pool_adjustments WHERE date = ?",
+  ).bind(date).first<{ s: number }>();
+  const used = await env.DB.prepare(
+    "SELECT COALESCE(SUM(used_seconds), 0) AS s FROM usage_events WHERE date = ?",
+  ).bind(date).first<{ s: number }>();
+  const base = (pool?.base_minutes ?? 90) * 60;
+  const adjustments = adj?.s ?? 0;
+  const consumed = used?.s ?? 0;
+  const remaining = Math.max(0, base + adjustments - consumed);
+  return {
+    date, base_seconds: base, adjustments_seconds: adjustments,
+    consumed_seconds: consumed, remaining_seconds: remaining,
+    locked: (pool?.locked ?? 0) === 1,
+  };
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const now = new Date();
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const date = url.searchParams.get("date") ?? todayNY(now);
+
+    try {
+      // ---- GET /pool?device_id=... — device view of the shared pool ----
+      if (path === "/pool" && req.method === "GET") {
+        const deviceId = url.searchParams.get("device_id") ?? "";
+        if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
+        const state = await poolState(env, date);
+        const settings = await getSettings(env);
+        return json({ ok: true, ...state, settings });
+      }
+
+      // ---- POST /heartbeat — lease issue/renew + usage report ----
+      if (path === "/heartbeat" && req.method === "POST") {
+        const body = await req.json() as {
+          device_id?: string; used_seconds?: number; display_on?: boolean;
+          monotonic_ms?: number; lease_id?: number | null;
+        };
+        const deviceId = body.device_id ?? "";
+        if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
+        const used = Math.max(0, Math.floor(body.used_seconds ?? 0));
+        const state = await poolState(env, date);
+        const leaseMinutes = Number(env.LEASE_MINUTES ?? 30);
+        const heartbeatSec = Number(env.HEARTBEAT_INTERVAL_SECONDS ?? 60);
+
+        // 1) Record usage first, so the balance this response returns is fresh.
+        //    used_seconds must be >= 0; display_off slices must be reported as 0
+        //    by the agent (the server also ignores display_on=false slices).
+        if (used > 0 && body.display_on !== false) {
+          await env.DB.prepare(
+            "INSERT INTO usage_events (device_id, date, used_seconds, display_on, monotonic_ms, lease_id, created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
+          ).bind(deviceId, date, used, body.monotonic_ms ?? null, body.lease_id ?? null, nowSec).run();
+          await env.DB.prepare(
+            "UPDATE leases SET remaining_seconds = MAX(0, remaining_seconds - ?) WHERE id = ?",
+          ).bind(used, body.lease_id ?? -1).run();
+          await env.DB.prepare(
+            "UPDATE devices SET last_seen_at = ? WHERE device_id = ?",
+          ).bind(nowSec, deviceId).run();
+        }
+        const fresh = await poolState(env, date);
+
+        // 2) Lease: reuse a live lease if it still has credit and time left,
+        //    otherwise issue a new one capped at remaining pool / lease size.
+        //    remaining <= 0 or parent-locked -> lease of 0 (device must lock).
+        let leaseId: number | null = null;
+        let leaseRemaining = 0;
+        let leaseExpiresAt = nowSec;
+        if (!fresh.locked && fresh.remaining_seconds > 0) {
+          const live = await env.DB.prepare(
+            "SELECT id, remaining_seconds, expires_at FROM leases WHERE device_id = ? AND date = ? AND remaining_seconds > 0 AND expires_at > ? ORDER BY id DESC LIMIT 1",
+          ).bind(deviceId, date, nowSec).first<{ id: number; remaining_seconds: number; expires_at: number }>();
+          if (live) {
+            leaseId = live.id;
+            leaseRemaining = Math.min(live.remaining_seconds, fresh.remaining_seconds);
+            leaseExpiresAt = nowSec + heartbeatSec * 2; // renewed on every heartbeat
+            await env.DB.prepare(
+              "UPDATE leases SET expires_at = ?, remaining_seconds = ? WHERE id = ?",
+            ).bind(leaseExpiresAt, leaseRemaining, leaseId).run();
+          } else {
+            const grant = Math.min(leaseMinutes * 60, fresh.remaining_seconds);
+            leaseExpiresAt = nowSec + heartbeatSec * 2;
+            const ins = await env.DB.prepare(
+              "INSERT INTO leases (device_id, date, granted_seconds, remaining_seconds, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ).bind(deviceId, date, grant, grant, leaseExpiresAt, nowSec).run();
+            leaseId = Number(ins.meta.last_row_id);
+            leaseRemaining = grant;
+          }
+        }
+        const settings = await getSettings(env);
+        return json({
+          ok: true, date, remaining_seconds: fresh.remaining_seconds,
+          consumed_seconds: fresh.consumed_seconds, locked: fresh.locked,
+          lease_id: leaseId, lease_remaining_seconds: leaseRemaining,
+          lease_expires_at: leaseExpiresAt,
+          server_time_unix: nowSec,
+          settings,
+        });
+      }
+
+      // ---- POST /parent/add-time { date, delta_minutes, reason } ----
+      if (path === "/parent/add-time" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { date?: string; delta_minutes?: number; reason?: string };
+        const d = body.date ?? todayNY(now);
+        const deltaSec = Math.floor((body.delta_minutes ?? 0) * 60);
+        if (!Number.isFinite(deltaSec) || deltaSec === 0) return err("delta_minutes must be a non-zero number");
+        await ensurePoolRow(env, d);
+        await env.DB.prepare(
+          "INSERT INTO pool_adjustments (date, delta_seconds, reason, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(d, deltaSec, body.reason ?? "", nowSec).run();
+        await env.DB.prepare(
+          "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(d, deltaSec > 0 ? "add_time" : "subtract_time", `${deltaSec / 60} min (${body.reason ?? ""})`, nowSec).run();
+        return json({ ok: true, ...(await poolState(env, d)) });
+      }
+
+      // ---- POST /parent/lock { date, locked } ----
+      if (path === "/parent/lock" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { date?: string; locked?: boolean };
+        const d = body.date ?? todayNY(now);
+        await ensurePoolRow(env, d);
+        await env.DB.prepare("UPDATE daily_pool SET locked = ? WHERE date = ?")
+          .bind(body.locked ? 1 : 0, d).run();
+        await env.DB.prepare(
+          "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(d, body.locked ? "lock" : "unlock", "", nowSec).run();
+        return json({ ok: true, ...(await poolState(env, d)) });
+      }
+
+      // ---- GET /parent/settings — current username mapping ----
+      if (path === "/parent/settings" && req.method === "GET") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        return json({ ok: true, settings: await getSettings(env) });
+      }
+
+      // ---- POST /parent/settings { charlie_username, parent_usernames } ----
+      // parent_usernames accepts an array or a comma-separated string.
+      // Validates both fields; on success the agent picks the new mapping
+      // up on its next heartbeat (~60 s) with no reinstall, and the pool
+      // is NOT reset (it is family-level, keyed by device_id in usage_events).
+      if (path === "/parent/settings" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { charlie_username?: unknown; parent_usernames?: unknown };
+        const charlie = normalizeUsername(body.charlie_username);
+        const parents = parseParentUsernames(body.parent_usernames);
+        if (charlie === null) return err("charlie_username must be a non-empty Windows username (1-64 chars, no / \\ : * ? \" < > |)");
+        if (parents === null) return err("parent_usernames must be 1-4 non-empty Windows usernames (array or comma-separated)");
+        const settings: UsernameSettings = { charlie_username: charlie, parent_usernames: parents };
+        await saveSettings(env, settings, nowSec);
+        await env.DB.prepare(
+          "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(date, "set_usernames", `charlie=${charlie}; parents=${parents.join(", ")}`, nowSec).run();
+        return json({ ok: true, settings });
+      }
+
+      // ---- GET /parent/status?date=... — panel view ----
+      if (path === "/parent/status" && req.method === "GET") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const state = await poolState(env, date);
+        const devices = await env.DB.prepare(
+          "SELECT device_id, platform, label, last_seen_at FROM devices ORDER BY device_id",
+        ).all();
+        const perDevice = await env.DB.prepare(
+          "SELECT device_id, COALESCE(SUM(used_seconds), 0) AS s FROM usage_events WHERE date = ? GROUP BY device_id",
+        ).bind(date).all<{ device_id: string; s: number }>();
+        const whitelist = await env.DB.prepare(
+          "SELECT device_id, app_id, app_label FROM whitelist ORDER BY device_id, app_id",
+        ).all();
+        const actions = await env.DB.prepare(
+          "SELECT action, detail, created_at FROM parent_actions WHERE date = ? ORDER BY id DESC LIMIT 20",
+        ).bind(date).all();
+        return json({ ok: true, pool: state, settings: await getSettings(env), devices: devices.results ?? [], per_device: perDevice.results ?? [], whitelist: whitelist.results ?? [], recent_actions: actions.results ?? [] });
+      }
+
+      return err("not found", 404);
+    } catch (e) {
+      return err(`server error: ${e instanceof Error ? e.message : String(e)}`, 500);
+    }
+  },
+};
