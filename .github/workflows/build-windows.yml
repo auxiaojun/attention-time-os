@@ -112,3 +112,4 @@ jobs:
           name: Attention Time OS — Windows installer v0.1
           files: dist/*.exe
           generate_release_notes: true
+          # trigger release
