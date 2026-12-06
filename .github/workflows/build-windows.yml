@@ -1,0 +1,114 @@
+name: Build Windows installer
+
+# Builds AttentionTimeAgent.exe, AttentionTimeOverlay.exe and the
+# self-contained AttentionTimeSetup.exe (which bundles the other two
+# plus nssm.exe) with PyInstaller on a Windows runner.
+# Push a commit whose message contains "[release]" to also publish the
+# GitHub Release v0.1-windows with the three .exe files attached.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Unit tests (core logic)
+        run: python -m unittest discover -s windows-agent/tests -v
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller tzdata
+
+      - name: Get NSSM (bundled into the setup exe)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          $ok = $false
+          try {
+            Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile tools/nssm.zip -TimeoutSec 60
+            Expand-Archive tools/nssm.zip -DestinationPath tools/nssm -Force
+            Copy-Item tools/nssm/nssm-2.24/win64/nssm.exe tools/nssm.exe
+            $ok = $true
+            Write-Host "NSSM downloaded from nssm.cc"
+          } catch {
+            Write-Host "nssm.cc failed ($($_.Exception.Message)); trying Chocolatey package..."
+          }
+          if (-not $ok) {
+            Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/nssm/2.24.0" -OutFile tools/nssm.nupkg -TimeoutSec 120
+            Expand-Archive tools/nssm.nupkg -DestinationPath tools/nupkg -Force
+            Copy-Item tools/nupkg/tools/nssm-2.24/win64/nssm.exe tools/nssm.exe
+            Write-Host "NSSM downloaded from Chocolatey"
+          }
+          $nssm = Get-Item tools/nssm.exe
+          if ($nssm.Length -lt 100000) { throw "nssm.exe looks wrong ($($nssm.Length) bytes)" }
+          Write-Host "nssm.exe: $($nssm.Length) bytes"
+
+      - name: Build agent + overlay exes
+        run: |
+          pyinstaller --onefile --noconsole --name AttentionTimeAgent --hidden-import=overlay --collect-all tzdata windows-agent/agent.py
+          pyinstaller --onefile --windowed --name AttentionTimeOverlay --collect-all tzdata windows-agent/overlay_host.py
+
+      - name: Build setup exe (bundles agent + overlay + nssm)
+        run: |
+          pyinstaller --onefile --windowed --name AttentionTimeSetup --add-binary "dist/AttentionTimeAgent.exe;." --add-binary "dist/AttentionTimeOverlay.exe;." --add-binary "tools/nssm.exe;." --collect-all tzdata windows-agent/setup_gui.py
+
+      - name: Verify PE files
+        shell: pwsh
+        run: |
+          $fail = $false
+          foreach ($f in Get-ChildItem dist/*.exe) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)[0..1]
+            $mz = ([char]$bytes[0]) + ([char]$bytes[1])
+            Write-Host "$($f.Name): $($f.Length) bytes, magic=$mz"
+            if ($mz -ne "MZ" -or $f.Length -lt 100000) { $fail = $true }
+          }
+          if ($fail) { throw "PE verification failed" }
+
+      - name: Smoke test frozen agent (dummy config, 8 s alive)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path smoke | Out-Null
+          Copy-Item dist/AttentionTimeAgent.exe smoke/
+          @{ worker_url = "https://127.0.0.1:9"; device_id = "win-smoke-test";
+             device_token = "smoke"; charlie_username = "charlie";
+             pin_salt_hex = "00"; pin_hash_hex = "00" } |
+            ConvertTo-Json | Out-File smoke/config.json -Encoding utf8
+          $p = Start-Process -FilePath smoke/AttentionTimeAgent.exe -ArgumentList "--no-ui" -WorkingDirectory smoke -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "frozen agent exited early (exit $($p.ExitCode)) — import/tzdata failure?" }
+          Write-Host "frozen agent stayed alive for 8 s (zoneinfo + imports OK)"
+          Stop-Process -Id $p.Id -Force
+
+      - name: Smoke test setup --self-test
+        run: dist/AttentionTimeSetup.exe --self-test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exes
+          path: dist/*.exe
+
+  release:
+    needs: build
+    if: contains(github.event.head_commit.message, '[release]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-exes
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1-windows
+          name: Attention Time OS — Windows installer v0.1
+          files: dist/*.exe
+          generate_release_notes: true
