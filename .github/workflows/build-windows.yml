@@ -35,21 +35,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path tools | Out-Null
           $ok = $false
-          try {
-            Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile tools/nssm.zip -TimeoutSec 60
-            Expand-Archive tools/nssm.zip -DestinationPath tools/nssm -Force
-            Copy-Item tools/nssm/nssm-2.24/win64/nssm.exe tools/nssm.exe
-            $ok = $true
-            Write-Host "NSSM downloaded from nssm.cc"
-          } catch {
-            Write-Host "nssm.cc failed ($($_.Exception.Message)); trying Chocolatey package..."
+          for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+            try {
+              Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile tools/nssm.zip -TimeoutSec 60
+              Expand-Archive tools/nssm.zip -DestinationPath tools/nssm -Force
+              Copy-Item tools/nssm/nssm-2.24/win64/nssm.exe tools/nssm.exe
+              $ok = $true
+              Write-Host "NSSM downloaded from nssm.cc"
+            } catch {
+              Write-Host "nssm.cc failed, retrying..."
+              Start-Sleep -Seconds 10
+            }
           }
-          if (-not $ok) {
-            Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/nssm/2.24.0" -OutFile tools/nssm.nupkg -TimeoutSec 120
-            Expand-Archive tools/nssm.nupkg -DestinationPath tools/nupkg -Force
-            Copy-Item tools/nupkg/tools/nssm-2.24/win64/nssm.exe tools/nssm.exe
-            Write-Host "NSSM downloaded from Chocolatey"
-          }
+          if (-not $ok) { throw "nssm.cc download failed after 3 attempts" }
           $nssm = Get-Item tools/nssm.exe
           if ($nssm.Length -lt 100000) { throw "nssm.exe looks wrong ($($nssm.Length) bytes)" }
           Write-Host "nssm.exe: $($nssm.Length) bytes"
