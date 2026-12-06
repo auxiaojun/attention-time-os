@@ -91,10 +91,14 @@ class SyncClient:
         self.device_token = device_token
 
     def _post(self, path: str, body: dict) -> dict:
+        # workers.dev runs Cloudflare Browser Integrity Check: the default
+        # urllib User-Agent ("Python-urllib/...") is rejected with 403/1010.
+        # A descriptive app User-Agent passes BIC (per Cloudflare docs).
         req = urllib.request.Request(
             self.worker_url + path,
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json",
+                     "User-Agent": "AttentionTimeOS/1.0 (Windows)",
                      "X-Device-Token": self.device_token},
             method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
