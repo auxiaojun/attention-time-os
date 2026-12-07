@@ -7,14 +7,17 @@ install step: the agent + overlay + NSSM binaries are bundled inside this
 exe by the build workflow (see .github/workflows/build-windows.yml) and
 extracted to the install dir at install time.
 
-Prompts (all entered at install time — nothing real is embedded):
+Prompts (entered at install time — the backend connection is baked in):
   1. Charlie's Windows username — INITIAL value only; change it later in
      the parent panel ("账号设置"), no reinstall, takes effect in ~60 s.
   2. Parent admin username — INITIAL value only (same: editable in the
      panel, supports up to 4 super-admin usernames, comma-separated).
-  3. Worker URL (Cloudflare Worker, e.g. https://attention-time-os.<you>.workers.dev)
-  4. Device token (from the Cloudflare setup step; masked)
-  5. Parent PIN, 4-8 digits (masked; stored only as salt + PBKDF2 hash)
+  3. Parent PIN, 4-8 digits (masked; stored only as salt + PBKDF2 hash)
+  Device ID defaults to win-charlie-laptop (editable in the installer).
+  Worker URL + device token are NOT asked: they are baked into this
+  installer (DEFAULT_WORKER_URL / DEFAULT_DEVICE_TOKEN below) so the
+  parent never has to find, copy, or paste them. They are the same for
+  every install of this family's laptop.
 
 What install does:
   1. Refuses if not run as Administrator (offers to relaunch elevated).
@@ -32,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.0). The installer window title shows it, and the
+(this build: 0.2.2). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -57,6 +60,24 @@ from core import hash_pin  # noqa: E402  (bundled by PyInstaller)
 from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
+
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request):
+# the Worker URL and device token never change between installs of this
+# family's laptop, so the installer no longer asks for them — it writes
+# these straight into config.json. Only the two usernames, the device ID
+# and the parent PIN are entered at install time.
+#
+# Exposure note, read before rotating or forking: the device token is a
+# device-identity credential. Anyone holding it can report usage as
+# win-charlie-laptop (heartbeat), but it cannot add time, change
+# settings, unlock the laptop, or read the parent token. It is baked
+# into this installer AND into the public Release exe, so treat the
+# Release download the way you would treat the token itself. If it ever
+# needs rotating, re-seed D1 with a new device token (deploy script),
+# update DEFAULT_DEVICE_TOKEN here, and rebuild.
+DEFAULT_WORKER_URL = "https://attention-time-os.auxiaojun-su.workers.dev"
+DEFAULT_DEVICE_TOKEN = "OA_2Sb9NtyJJ621o1OH5hVoktY9qCCtcmp8nRpTbxwY"
+DEFAULT_DEVICE_ID = "win-charlie-laptop"
 
 VERSION = APP_VERSION
 DEFAULT_INSTALL_DIR = r"C:\Program Files\AttentionTimeOS"
@@ -350,23 +371,25 @@ class SetupApp:
         ttk.Label(frm, text="用户名只是初始值：以后改名不用重装，在家长面板“账号设置”里改，"
                             "约 60 秒内生效（下次同步时），当天的剩余额度不会清零。",
                   wraplength=580, justify="left",
+                  foreground="grey").pack(anchor="w", pady=(0, 4))
+        ttk.Label(frm, text="已内置，不用填：Worker 网址 " + DEFAULT_WORKER_URL +
+                            "，设备已绑定 win-charlie-laptop（设备 Token 已内置，不显示）。",
+                  wraplength=580, justify="left",
                   foreground="grey").pack(anchor="w", pady=(0, 10))
 
         self.entries: dict[str, ttk.Entry] = {}
         fields = [
             ("charlie", "查理的 Windows 用户名（初始值，可在面板里改）", "例如 charlie"),
             ("parent", "家长管理员用户名（初始值，可在面板里改）", "例如 xiaojun"),
-            ("worker_url", "Worker 网址", "https://attention-time-os.<你的子域>.workers.dev"),
             ("device_id", "设备 ID", "win-charlie-laptop"),
-            ("device_token", "设备 Token（Cloudflare 设置步骤里给的）", "粘贴后不显示"),
             ("pin", "家长 PIN（4–8 位数字，只有家长知道）", "4–8 位数字"),
         ]
         for key, label, hint in fields:
             ttk.Label(frm, text=label).pack(anchor="w")
             e = ttk.Entry(frm, width=70,
-                          show="•" if key in ("device_token", "pin") else "")
-            e.insert(0, hint if key in ("worker_url", "device_id") else "")
-            if key in ("worker_url", "device_id"):
+                          show="•" if key == "pin" else "")
+            e.insert(0, hint if key == "device_id" else "")
+            if key == "device_id":
                 e.config(foreground="grey")
                 e.bind("<FocusIn>", lambda ev, w=e: self._clear_hint(w))
             e.pack(anchor="w", pady=(0, 8))
@@ -437,8 +460,6 @@ class SetupApp:
                 self.root.destroy()
             return
         vals = {k: e.get().strip() for k, e in self.entries.items()}
-        if vals["worker_url"].startswith("https://attention-time-os.<"):
-            vals["worker_url"] = ""
         if vals["device_id"] == "win-charlie-laptop" and \
                 self.entries["device_id"].cget("foreground") == "grey":
             vals["device_id"] = "win-charlie-laptop"
@@ -447,10 +468,6 @@ class SetupApp:
             errors.append("请填写查理的 Windows 用户名。")
         if not vals["parent"]:
             errors.append("请填写家长管理员用户名。")
-        if not vals["worker_url"].startswith("https://"):
-            errors.append("Worker 网址不对：要以 https:// 开头。")
-        if not vals["device_token"]:
-            errors.append("请填写设备 Token（Cloudflare 设置步骤里给的）。")
         pin = vals["pin"]
         if not (pin.isdigit() and 4 <= len(pin) <= 8):
             errors.append("家长 PIN 必须是 4–8 位数字。")
@@ -464,8 +481,11 @@ class SetupApp:
 
         def work():
             try:
-                inst.install(vals["charlie"], vals["parent"], vals["worker_url"],
-                             vals["device_token"], pin, vals["device_id"])
+                # Worker URL + device token are baked in (DEFAULT_* above),
+                # not asked from the parent.
+                inst.install(vals["charlie"], vals["parent"],
+                             DEFAULT_WORKER_URL, DEFAULT_DEVICE_TOKEN,
+                             pin, vals["device_id"])
                 self._log("")
                 self._log("安装完成！请按 TESTING.md 的清单验证：")
                 self._log("  1. 用查理账号登录，右下角应出现倒计时。")
@@ -514,6 +534,13 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
+    # Baked-in backend connection (v0.2.2): the installer must carry the
+    # real Worker URL + device token, or a fresh install cannot sync.
+    assert DEFAULT_WORKER_URL.startswith("https://") and \
+        DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"
+    assert DEFAULT_DEVICE_TOKEN.startswith("OA_") and \
+        len(DEFAULT_DEVICE_TOKEN) >= 20, "bad baked device token"
+    assert DEFAULT_DEVICE_ID == "win-charlie-laptop"
     assert base_limit_seconds() in (90 * 60, 180 * 60), "pool math broken"
     salt = _secrets.token_bytes(16)
     assert verify_pin("123456", salt.hex(), hash_pin("123456", salt))

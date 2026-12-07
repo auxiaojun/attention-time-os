@@ -1070,10 +1070,10 @@ class TestAgentDisplay(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     """APP_VERSION (version.py) is the single source of truth: every
     build must be identifiable on the running app (overlay, installer,
-    panel). This batch is 0.2.1."""
+    panel). This batch is 0.2.2."""
 
-    def test_version_is_0_2_1_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.2.1")
+    def test_version_is_0_2_2_and_well_formed(self):
+        self.assertEqual(APP_VERSION, "0.2.2")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1105,6 +1105,6 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.2.1")
+        self.assertEqual(captured.get("agent_version"), "0.2.2")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)

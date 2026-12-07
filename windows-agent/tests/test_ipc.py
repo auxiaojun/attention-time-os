@@ -1,4 +1,4 @@
-"""Unit tests for the v0.2.1 production IPC: service status file,
+"""Unit tests for the v0.2.2 production IPC: service status file,
 lock marker, named-pipe PIN channel, and the overlay_host poll loop.
 
 Run on Linux:  python3 -m unittest discover -s tests -v
@@ -32,7 +32,7 @@ from service_status import (STATUS_KEYS, default_lock_path,
 
 def _status_kwargs(**over):
     kw = {"remaining_seconds": 1800, "paused": False, "locked": False,
-          "date": "2026-12-06", "agent_version": "0.2.1",
+          "date": "2026-12-06", "agent_version": "0.2.2",
           "now_mono_ms": 100_000}
     kw.update(over)
     return kw
@@ -50,7 +50,7 @@ class TestServiceStatusFile(unittest.TestCase):
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertEqual(st["date"], "2026-12-06")
-        self.assertEqual(st["agent_version"], "0.2.1")
+        self.assertEqual(st["agent_version"], "0.2.2")
         self.assertEqual(st["monotonic_ms"], 100_000)
 
     def test_no_sensitive_keys_ever_written(self):
@@ -296,7 +296,7 @@ class TestAgentWritesStatusAndLock(unittest.TestCase):
         self.assertIsNotNone(st)
         self.assertEqual(st["remaining_seconds"], agent.state.remaining)
         self.assertEqual(st["date"], agent.state.date)
-        self.assertEqual(st["agent_version"], "0.2.1")
+        self.assertEqual(st["agent_version"], "0.2.2")
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertTrue(status_is_fresh(st, agent.api.monotonic_ms()))

@@ -100,10 +100,10 @@ for (const bad of ["abc", "v0.2.0", "0.2", "0.2.0.1", "", 123, null, "9".repeat(
 }
 
 // 5) A newer version overwrites the old one.
-r = await hb("0.2.1");
-assert("heartbeat with 0.2.1 overwrites stored version", r.status === 200 && storedVersion === "0.2.1");
+r = await hb("0.2.2");
+assert("heartbeat with 0.2.2 overwrites stored version", r.status === 200 && storedVersion === "0.2.2");
 r = await call("/parent/status", { parentToken: PARENT });
-assert("status returns agent_version 0.2.1", r.data.devices[0].agent_version === "0.2.1");
+assert("status returns agent_version 0.2.2", r.data.devices[0].agent_version === "0.2.2");
 
 // 6) Heartbeat without a device token still 401s (version never bypasses auth).
 r = await call("/heartbeat", { method: "POST", body: { device_id: "win-1", agent_version: "0.2.0" } });

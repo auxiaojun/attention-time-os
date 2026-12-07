@@ -5,18 +5,27 @@
 Run in `windows-agent/`:
 
 ```bash
-python3 -m py_compile agent.py core.py winapi.py state.py overlay.py overlay_host.py display_state.py service_status.py pin_pipe.py version.py
+python3 -m py_compile agent.py core.py winapi.py state.py overlay.py overlay_host.py display_state.py service_status.py pin_pipe.py version.py setup_gui.py
 python3 -m unittest discover -s tests -v
 ```
 
 Results recorded at build time (re-run to confirm on your machine):
 
-- `py_compile`: all ten Python files compile. `overlay.py` is imported
+- `py_compile`: all eleven Python files compile. `overlay.py` is imported
   by the tests with `tkinter` mocked (the real `tkinter` module is not
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
-- `test_core.py` + `test_display.py` + `test_ipc.py`: **138 tests, all
-  passing** (was 92). New coverage in this build (v0.2.1, production IPC):
+- `test_core.py` + `test_display.py` + `test_ipc.py` +
+  `test_installer_defaults.py`: **144 tests, all
+  passing** (was 138). New coverage in this build (v0.2.2, baked-in
+  installer connection):
+  - Installer defaults: `DEFAULT_WORKER_URL` is exactly the live
+    backend, `DEFAULT_DEVICE_TOKEN` is exactly the deployed device
+    token, the GUI field list contains no Worker URL / device-token
+    prompt (regression guard for the 2026-12-07 parent complaint),
+    and `setup_gui.self_test()` (run by the workflow as
+    `AttentionTimeSetup.exe --self-test`) asserts the baked values.
+  - (Previous coverage, unchanged: production IPC — see below.)
   - Service status file: exact non-sensitive key set (no token / PIN /
     username can ever be written); fresh vs stale (>10 s) vs missing /
     corrupt / extra-key / wrong-type reports; atomic write replaces;
@@ -70,8 +79,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.2.1"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.2.1`
+  - Version: `APP_VERSION = "0.2.2"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.2.2`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -155,7 +164,7 @@ for the metering checks. Check each box only after seeing it happen.
 - [ ] At 0 (use a test day: set today's limit to 1 min via the panel, or
       add −89 min), the laptop locks (Win+L) and the full-screen lock
       overlay appears; Charlie's own PIN does not dismiss it.
-      In production (v0.2.1) the lock screen is driven by `lock.json`
+      In production (v0.2.2) the lock screen is driven by `lock.json`
       and the PIN goes over the named pipe to the service — it is no
       longer a Phase 1.1 item. Do not mark this item "verified" if only
       the Win+L lock was seen.
@@ -234,10 +243,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.2.1".
-- [ ] The countdown overlay shows "v0.2.1" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.2.1".
-- [ ] The parent panel's device table shows "笔记本版本 v0.2.1" for the
+- [ ] The installer window title shows "Attention Time OS v0.2.2".
+- [ ] The countdown overlay shows "v0.2.2" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.2.2".
+- [ ] The parent panel's device table shows "笔记本版本 v0.2.2" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -307,5 +316,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.2.1
+  verified by reading only; confirm the installer title shows v0.2.2
   on the real laptop (checklist F6).
