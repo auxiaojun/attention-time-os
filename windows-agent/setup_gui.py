@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.2). The installer window title shows it, and the
+(this build: 0.2.3). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.3):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -534,7 +534,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.2.3): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

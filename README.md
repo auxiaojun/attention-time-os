@@ -90,7 +90,7 @@ Build date: 2026-12-06. Target user: Charlie, 13. First device: Windows laptop.
   overlay or the agent does not clear it. The panel PIN-change path
   (panel-password auth) is unaffected. Failed attempts never log the PIN.
 - **Version is visible everywhere (2026-12-06).** `version.py`
-  (`APP_VERSION`, this build: **0.2.2**) is the single source of truth —
+  (`APP_VERSION`, this build: **0.2.3**) is the single source of truth —
   whoever changes code bumps it in the SAME batch. It is shown in the
   installer window title, on the countdown overlay (small text under the
   countdown) and on the lock screen, sent on every heartbeat, stored per
@@ -364,9 +364,11 @@ windows-phase1/
 Version rule: **whoever changes code bumps `windows-agent/version.py`
 `APP_VERSION` in the SAME batch** — the installer, overlay, lock screen
 and panel all read from that one value, so the user can always see which
-build is running. The current build is **v0.2.2** (includes PIN change,
+build is running. The current build is **v0.2.3** (includes PIN change,
 date anchor, Pause, Safe Mode, PIN lockout, display monitoring, the
-production countdown/lock IPC: status.json + named-pipe PIN unlock, and
-the baked-in Worker URL + device token in the installer).
+production countdown/lock IPC: status.json + named-pipe PIN unlock, the
+baked-in Worker URL + device token in the installer, and the panel
+add-time unlock fix: the agent now adopts the server's
+`remaining_seconds` on every heartbeat).
 
-v0.2.2
+v0.2.3

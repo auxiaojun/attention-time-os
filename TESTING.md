@@ -16,9 +16,14 @@ Results recorded at build time (re-run to confirm on your machine):
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
-  `test_installer_defaults.py`: **144 tests, all
-  passing** (was 138). New coverage in this build (v0.2.2, baked-in
-  installer connection):
+  `test_installer_defaults.py`: **147 tests, all
+  passing** (was 144). New coverage in this build (v0.2.3, panel add-time unlock):
+  - Remaining sync: heartbeat `remaining_seconds` is adopted (derived
+    into local adjustments after `consumed_seconds`); a panel add-time
+    raises local remaining and unlocks a locked laptop on the next tick,
+    a subtract-time lowers it at once, and a heartbeat without the field
+    (old Worker) keeps last-known adjustments (regression tests fail
+    without the fix: 2 of 3 fail on v0.2.2 code).
   - Installer defaults: `DEFAULT_WORKER_URL` is exactly the live
     backend, `DEFAULT_DEVICE_TOKEN` is exactly the deployed device
     token, the GUI field list contains no Worker URL / device-token
@@ -79,8 +84,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.2.2"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.2.2`
+  - Version: `APP_VERSION = "0.2.3"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.2.3`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -159,6 +164,10 @@ for the metering checks. Check each box only after seeing it happen.
       ~60 s. Parent use (Switch User to parent account) reduces it by 0.
 - [ ] `POST /parent/add-time` +10 min appears in the panel and on the
       laptop within one heartbeat.
+- [ ] Locked laptop unlocks after a panel add-time (v0.2.3 fix): let the
+      laptop lock at 0, add +10 min in the panel, and confirm within one
+      heartbeat (~60 s) the countdown shows ~10 min and the lock screen
+      dismisses without a PIN. Before v0.2.3 the laptop stayed locked.
 
 ### C. Lock / re-lock / parent mode
 - [ ] At 0 (use a test day: set today's limit to 1 min via the panel, or
@@ -243,10 +252,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.2.2".
-- [ ] The countdown overlay shows "v0.2.2" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.2.2".
-- [ ] The parent panel's device table shows "笔记本版本 v0.2.2" for the
+- [ ] The installer window title shows "Attention Time OS v0.2.3".
+- [ ] The countdown overlay shows "v0.2.3" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.2.3".
+- [ ] The parent panel's device table shows "笔记本版本 v0.2.3" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -316,5 +325,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.2.2
+  verified by reading only; confirm the installer title shows v0.2.3
   on the real laptop (checklist F6).

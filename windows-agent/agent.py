@@ -652,6 +652,20 @@ class Agent:
             # consumed is authoritative server-side, so re-derive it.
             if "consumed_seconds" in resp:
                 self.state.consumed_seconds = int(resp["consumed_seconds"])
+            # Server remaining is authoritative too (base + adjustments -
+            # consumed, where adjustments are the panel's add/subtract-time).
+            # The local agent never adopts adjustments on its own, so derive
+            # them from the server remaining AFTER adopting consumed above.
+            # Without this, a panel add-time never reaches the laptop: the
+            # local remaining stays 0 and a locked laptop stays locked
+            # until the next day (found by the Xiaomi cross-impact audit,
+            # 2026-12-07). Absent field (old Worker) keeps last-known.
+            if "remaining_seconds" in resp:
+                self.state.adjustments_seconds = (
+                    int(resp["remaining_seconds"])
+                    - self.state.base_seconds
+                    + self.state.consumed_seconds
+                )
             if "locked" in resp:
                 self.state.parent_locked = bool(resp["locked"])
             self.store.save(self.state)
