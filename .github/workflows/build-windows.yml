@@ -107,8 +107,8 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1-windows
-          name: Attention Time OS — Windows installer v0.1
+          tag_name: v0.2-windows
+          name: Attention Time OS — Windows installer v0.2
           files: dist/*.exe
           generate_release_notes: true
           # trigger release
