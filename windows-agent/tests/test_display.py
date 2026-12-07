@@ -129,9 +129,36 @@ class TestSafeBootEntries(unittest.TestCase):
                 safeboot_entries(bad)
 
     def test_register_unregister_noop_off_windows(self):
-        # On Linux there is no registry: both report False and never raise.
+        # Off Windows there is no registry: both report False and never raise.
+        if os.name == "nt":
+            self.skipTest("Windows has a real registry; see "
+                          "test_register_unregister_windows below")
         self.assertFalse(register_safe_boot("AttentionTimeOS"))
         self.assertFalse(unregister_safe_boot("AttentionTimeOS"))
+
+    @unittest.skipUnless(os.name == "nt", "needs the Windows registry")
+    def test_register_unregister_windows(self):
+        # On Windows (CI runner, admin) register really writes the HKLM
+        # SafeBoot keys and returns True — asserting False here is what
+        # broke the CI build. Use a test-only service name so the real
+        # service's keys are never touched, and clean up in finally.
+        import winreg
+        name = "AttentionTimeOS-Test"
+        try:
+            self.assertTrue(register_safe_boot(name))
+            for key_path, _ in safeboot_entries(name):
+                key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path)
+                try:
+                    value, _ = winreg.QueryValueEx(key, "")
+                    self.assertEqual(value, "Service")
+                finally:
+                    winreg.CloseKey(key)
+            self.assertTrue(unregister_safe_boot(name))
+            for key_path, _ in safeboot_entries(name):
+                with self.assertRaises(FileNotFoundError):
+                    winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path)
+        finally:
+            unregister_safe_boot(name)
 
 
 class TestOverlayVersionAndLockout(unittest.TestCase):
