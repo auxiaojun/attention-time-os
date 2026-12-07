@@ -15,11 +15,193 @@ on Linux it is never loaded, so tests do not need a display.
 """
 from __future__ import annotations
 
+import os
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 
 from core import format_remaining
+from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
+                           monotonic_ms, parse_console_display_state,
+                           write_display_state)
+from version import APP_VERSION
+
+# WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
+WM_POWERBROADCAST = 0x0218
+PBT_POWERSETTINGCHANGE = 0x8013
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
+
+
+def format_lockout_message(remaining_seconds: int) -> str:
+    """Lockout message for the PIN entry: "输错太多次，请 X 分钟后再试。"
+    Under a minute, seconds are shown instead. Pure function, unit-tested."""
+    s = max(0, int(remaining_seconds))
+    if s >= 60:
+        return f"输错太多次，请 {(s + 59) // 60} 分钟后再试。"
+    return f"输错太多次，请 {s} 秒后再试。"
+
+
+class DisplayPowerWatcher:
+    """Reports real OS display power state to the SYSTEM service.
+
+    Runs in the user session (this process owns a window, so it can
+    receive WM_POWERBROADCAST). Registers RegisterPowerSettingNotification
+    for GUID_CONSOLE_DISPLAY_STATE on a hidden message-only window and
+    writes every change to the shared display-state file (see
+    display_state.py) that the service polls once a tick.
+
+    Windows-only: start() is a no-op (returns False) off Windows, and
+    every Windows call is guarded — if registration fails the watcher
+    simply never reports, and the service falls back to "display ON"
+    (fail closed). The thread is a daemon; the WndProc callback is kept
+    alive as an instance attribute so ctypes never calls freed memory.
+    """
+
+    def __init__(self, report_path: str):
+        self.report_path = report_path
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._wndproc = None  # WINFUNCTYPE callback; must stay referenced
+        self._hwnd = None
+
+    def start(self) -> bool:
+        """Start the watcher thread. Returns False off Windows."""
+        if os.name != "nt":
+            return False
+        # Displays are on when the user session starts the overlay; write
+        # an initial fresh "on" report so the service has a signal even
+        # before the first power notification arrives.
+        try:
+            write_display_state(self.report_path, True, monotonic_ms())
+        except Exception:
+            pass
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="display-power-watcher")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _on_setting(self, guid_bytes: bytes, data: bytes) -> None:
+        """Handle one POWERBROADCAST_SETTING payload (also unit-testable
+        via parse_console_display_state). Writes only real changes."""
+        on = parse_console_display_state(guid_bytes, data)
+        if on is None:
+            return
+        try:
+            write_display_state(self.report_path, on, monotonic_ms())
+        except Exception:
+            pass  # file write failing must never kill the watcher thread
+
+    def _run(self) -> None:
+        try:
+            import ctypes
+            import sys
+            from ctypes import wintypes
+        except Exception:
+            # ctypes unavailable: no watcher. The service falls back to
+            # "display ON" (fail closed), so this is safe to skip.
+            return
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            WndProcType = ctypes.WINFUNCTYPE(
+                ctypes.c_long, wintypes.HWND, ctypes.c_uint,
+                wintypes.WPARAM, wintypes.LPARAM)
+
+            class WNDCLASSW(ctypes.Structure):
+                _fields_ = [("style", ctypes.c_uint),
+                            ("lpfnWndProc", WndProcType),
+                            ("cbClsExtra", ctypes.c_int),
+                            ("cbWndExtra", ctypes.c_int),
+                            ("hInstance", wintypes.HINSTANCE),
+                            ("hIcon", wintypes.HICON),
+                            ("hCursor", wintypes.HCURSOR),
+                            ("hbrBackground", wintypes.HBRUSH),
+                            ("lpszMenuName", wintypes.LPCWSTR),
+                            ("lpszClassName", wintypes.LPCWSTR)]
+
+            # Explicit restype/argtypes: WITHOUT these, ctypes defaults
+            # every function to returning c_int and passing ints as
+            # c_int — on 64-bit Windows that truncates HWND/LPARAM
+            # (pointer-sized) values, so the hidden window handle and
+            # the POWERBROADCAST_SETTING pointer would be wrong.
+            user32.RegisterClassW.restype = wintypes.ATOM
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, wintypes.HWND, wintypes.HMENU,
+                wintypes.HINSTANCE, wintypes.LPVOID]
+            user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+            user32.RegisterPowerSettingNotification.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            user32.PeekMessageW.restype = wintypes.BOOL
+            user32.PeekMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                wintypes.UINT, wintypes.UINT, wintypes.UINT]
+            user32.TranslateMessage.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = ctypes.c_long
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DefWindowProcW.restype = ctypes.c_long
+            user32.DefWindowProcW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+
+            watcher = self
+
+            def wndproc(hwnd, msg, wparam, lparam):
+                if msg == WM_POWERBROADCAST and wparam == PBT_POWERSETTINGCHANGE:
+                    try:
+                        # POWERBROADCAST_SETTING: GUID (16) + DWORD
+                        # DataLength (4) + Data bytes.
+                        raw = ctypes.string_at(lparam, 24)
+                        watcher._on_setting(raw[:16], raw[20:24])
+                    except Exception:
+                        pass
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc = WndProcType(wndproc)
+
+            hinstance = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSW(0, self._wndproc, 0, 0, hinstance, None, None,
+                           None, None, "AttentionTimeOSPowerWatcher")
+            if not user32.RegisterClassW(ctypes.byref(wc)):
+                return
+            hwnd = user32.CreateWindowExW(
+                0, "AttentionTimeOSPowerWatcher", None, 0,
+                0, 0, 0, 0, wintypes.HWND(-3), None, hinstance, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+            guid_buf = ctypes.create_string_buffer(
+                CONSOLE_DISPLAY_STATE_GUID_BYTES, 16)
+            if not user32.RegisterPowerSettingNotification(
+                    hwnd, guid_buf, DEVICE_NOTIFY_WINDOW_HANDLE):
+                return
+            msg = wintypes.MSG()
+            while not self._stop.is_set():
+                # Peek (non-blocking) so the thread can stop promptly.
+                if user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 0x0001):
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+                else:
+                    time.sleep(0.2)
+        except Exception as exc:  # noqa: BLE001 — watcher is best-effort
+            print(f"warning: display power watcher stopped ({exc})",
+                  file=sys.stderr)
+
+
+def start_display_power_watcher(report_path: str) -> DisplayPowerWatcher | None:
+    """Create + start the watcher. Returns None off Windows."""
+    watcher = DisplayPowerWatcher(report_path)
+    return watcher if watcher.start() else None
 
 
 class CountdownOverlay:
@@ -29,12 +211,24 @@ class CountdownOverlay:
         self.root.attributes("-topmost", True)
         self.root.overrideredirect(True)  # no title bar / close button
         self.root.configure(bg="#1f2937")
-        w, h = 220, 64
+        w, h = 220, 84
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         self.root.geometry(f"{w}x{h}+{sw - w - 16}+{sh - h - 48}")
         self.label = tk.Label(self.root, text="剩余 --:--", fg="white",
                               bg="#1f2937", font=("Segoe UI", 16, "bold"))
         self.label.pack(pady=(6, 0))
+        self._remaining = 0
+        self._paused = False
+        self._unknown = True  # no status report yet: show "--:--", never
+        # a stale number presented as current (see overlay_host).
+        self._lock = None  # the live LockScreen, if one is shown
+        # Version, visible without opening any settings (2026-12-06 rule:
+        # every build must be identifiable on the running app). Small grey
+        # text under the countdown.
+        self.version_label = tk.Label(self.root, text=f"v{APP_VERSION}",
+                                      fg="#9ca3af", bg="#1f2937",
+                                      font=("Segoe UI", 8))
+        self.version_label.pack()
         btn_row = tk.Frame(self.root, bg="#1f2937")
         btn_row.pack()
         tk.Button(btn_row, text="熄屏听", command=on_screen_off,
@@ -43,15 +237,79 @@ class CountdownOverlay:
                   bg="#374151", fg="white", font=("Segoe UI", 9)).pack(side="left", padx=4)
         self._stop = threading.Event()
 
-    def set_remaining(self, seconds: int) -> None:
-        text = f"剩余 {format_remaining(seconds)}"
+    def _render(self) -> None:
+        """Refresh the countdown label from the last known state.
+
+        While paused the label shows 已暂停 clearly instead of a running
+        countdown; the frozen remaining time is shown next to it so the
+        parent can see what is held. While unknown (no fresh status
+        report from the service) it shows "剩余 --:--" — a placeholder,
+        never a stale countdown presented as current. Runs on the Tk
+        thread via after().
+        """
+        if self._unknown:
+            text = "剩余 --:--"
+        elif self._paused:
+            text = f"已暂停 · 剩余 {format_remaining(self._remaining)}"
+        else:
+            text = f"剩余 {format_remaining(self._remaining)}"
         self.root.after(0, lambda: self.label.config(text=text))
 
-    def show_lock(self, on_pin) -> None:
-        """Open the full-screen lock window (in its own thread)."""
+    def set_remaining(self, seconds: int, paused: bool = False) -> None:
+        self._remaining = max(0, int(seconds))
+        self._paused = bool(paused)
+        self._unknown = False
+        self._render()
+
+    def set_unknown(self) -> None:
+        """No fresh status report: show the placeholder. Idempotent."""
+        if not self._unknown:
+            self._unknown = True
+            self._render()
+
+    def set_paused(self, paused: bool) -> None:
+        """Show / clear the paused state, keeping the frozen remaining."""
+        self._paused = bool(paused)
+        self._render()
+
+    def show_lock(self, on_pin, lockout_status=None) -> None:
+        """Open the full-screen lock window (in its own thread).
+
+        ``lockout_status`` is a callable returning (locked, seconds_left),
+        polled by the LockScreen to show the brute-force lockout
+        countdown and disable the submit button. None = no lockout
+        support (old caller); the agent always passes its own.
+        The live LockScreen is tracked in ``self._lock`` so the host can
+        dismiss it when the service clears the lock (see dismiss_lock).
+        A second show_lock while one is already shown is a no-op — the
+        screen is already up.
+        """
         from overlay import LockScreen
-        lock = LockScreen(on_pin)
+        if self._lock is not None and not self._lock.closed:
+            return
+        lock = LockScreen(on_pin, lockout_status=lockout_status,
+                          on_close=lambda: setattr(self, "_lock", None))
+        self._lock = lock
         threading.Thread(target=lock.run, daemon=True).start()
+
+    @property
+    def lock_shown(self) -> bool:
+        """True while a LockScreen is up (and not yet closed)."""
+        return self._lock is not None and not self._lock.closed
+
+    def dismiss_lock(self) -> None:
+        """Close the LockScreen if one is shown (service cleared the
+        lock, e.g. correct PIN via the pipe or panel add-time). The
+        destroy is scheduled on the lock window's own Tk loop; if it
+        somehow fails, Win+L + the service re-lock loop still enforce
+        the lock, so a stuck UI can never free the session."""
+        lock = self._lock
+        if lock is None or lock.closed:
+            return
+        try:
+            lock.root.after(0, lock.destroy)
+        except Exception:
+            pass
 
     def warn(self, seconds: int) -> None:
         top = tk.Toplevel(self.root)
@@ -71,10 +329,33 @@ class CountdownOverlay:
 class LockScreen:
     """Full-screen lock. Returns the entered PIN via callback; never exits
     on its own. The service (SYSTEM) also enforces Win+L + re-lock, so
-    killing this window does not free the session."""
+    killing this window does not free the session.
 
-    def __init__(self, on_pin):
+    Brute-force lockout (2026-12-06): after 5 consecutive wrong PINs
+    the agent locks PIN entry (5 min first, doubling per block, 30 min
+    cap). While locked out the submit button is disabled and a countdown
+    is shown; even the correct PIN is rejected until the lockout ends
+    (the agent enforces that in try_parent_pin — this UI only displays
+    it). ``lockout_status`` is a callable returning
+    (locked: bool, seconds_remaining: int); None disables the display.
+
+    ``on_pin`` contract (2026-12-06, v0.2.1 production IPC): it may
+    return a bool (in-process path: True = parent mode started) or a
+    result string (pipe path): "granted" closes the screen, "denied"
+    shows "PIN 不正确", "locked_out" refreshes the lockout UI,
+    "unavailable" (service/pipe unreachable) shows "服务未响应，请用
+    家长账号登录或面板加时" — a wrong message there would be worse
+    than useless, because the parent would keep retyping a right PIN.
+    ``on_close`` (optional) is called when the window is destroyed, so
+    the overlay can clear its reference to this screen.
+    """
+
+    def __init__(self, on_pin, lockout_status=None, on_close=None):
         self.on_pin = on_pin
+        self.lockout_status = lockout_status
+        self.on_close = on_close
+        self.closed = False
+        self._lockout_after_id = None
         self.root = tk.Tk()
         self.root.title("时间用完了")
         self.root.attributes("-topmost", True)
@@ -92,19 +373,108 @@ class LockScreen:
                               justify="center")
         self.entry.pack(pady=12)
         self.entry.bind("<Return>", lambda e: self._submit())
-        tk.Button(frame, text="家长解锁", command=self._submit,
-                  font=("Segoe UI", 14), bg="#2563eb", fg="white").pack(pady=8)
+        self.submit_btn = tk.Button(frame, text="家长解锁", command=self._submit,
+                                    font=("Segoe UI", 14), bg="#2563eb", fg="white")
+        self.submit_btn.pack(pady=8)
         self.msg = tk.Label(frame, text="", fg="#f87171", bg="#111827",
                             font=("Segoe UI", 11))
         self.msg.pack()
+        # Version, visible without opening any settings (same rule as the
+        # countdown overlay): the user can see which build is running.
+        tk.Label(frame, text=f"Attention Time OS v{APP_VERSION}",
+                 fg="#6b7280", bg="#111827", font=("Segoe UI", 10)).pack(pady=12)
+        self._refresh_lockout()
+
+    def _lockout(self) -> tuple[bool, int]:
+        """Current lockout state, or (False, 0) if unavailable / not locked."""
+        if self.lockout_status is None:
+            return False, 0
+        try:
+            locked, remaining = self.lockout_status()
+            return bool(locked), max(0, int(remaining))
+        except Exception:
+            return False, 0
+
+    def _set_locked_ui(self, locked: bool, remaining: int) -> None:
+        """Disable/enable PIN entry and show (or clear) the lockout message."""
+        state = "disabled" if locked else "normal"
+        self.entry.config(state=state)
+        self.submit_btn.config(state=state)
+        if locked:
+            self.msg.config(text=format_lockout_message(remaining))
+        # When unlocked the message is left alone unless it was the
+        # lockout text — _submit() sets the message for wrong PINs.
+
+    def _refresh_lockout(self) -> None:
+        """Re-poll the lockout state once a second while locked out, so
+        the countdown ticks and the button re-enables on expiry. Only
+        one chain ever runs: this invocation clears its own id first,
+        and callers only start a chain when none is running."""
+        self._lockout_after_id = None
+        locked, remaining = self._lockout()
+        if locked:
+            self._set_locked_ui(True, remaining)
+            self._lockout_after_id = self.root.after(1000, self._refresh_lockout)
+        else:
+            # Only clear a lockout message; a wrong-PIN message is
+            # overwritten by the next _submit() anyway.
+            try:
+                text = self.msg.cget("text")
+            except Exception:
+                text = ""
+            if isinstance(text, str) and text.startswith("输错太多次"):
+                self.msg.config(text="")
+            self._set_locked_ui(False, 0)
+
+    def destroy(self) -> None:
+        """Close the window (called by the overlay when the service
+        clears the lock). Idempotent; fires on_close once."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        if self.on_close is not None:
+            try:
+                self.on_close()
+            except Exception:
+                pass
 
     def _submit(self) -> None:
+        locked, remaining = self._lockout()
+        if locked:
+            self._set_locked_ui(True, remaining)
+            if self._lockout_after_id is None:
+                self._refresh_lockout()
+            return
         pin = self.entry.get().strip()
         self.entry.delete(0, "end")
-        if self.on_pin(pin):
-            self.root.destroy()
+        try:
+            result = self.on_pin(pin)
+        except Exception:
+            result = False
+        if result is True or result == "granted":
+            if self._lockout_after_id is not None:
+                try:
+                    self.root.after_cancel(self._lockout_after_id)
+                except Exception:
+                    pass
+                self._lockout_after_id = None
+            self.destroy()
+        elif result == "unavailable":
+            self.msg.config(text="服务未响应，请用家长账号登录或面板加时。")
         else:
-            self.msg.config(text="家长 PIN 不正确，请重试。")
+            # False / "denied" / anything else: wrong PIN. This failure
+            # may have just triggered the lockout.
+            locked, remaining = self._lockout()
+            if locked:
+                self._set_locked_ui(True, remaining)
+                if self._lockout_after_id is None:
+                    self._refresh_lockout()
+            else:
+                self.msg.config(text="家长 PIN 不正确，请重试。")
 
     def run(self) -> None:
         self.root.mainloop()

@@ -1,18 +1,40 @@
 """Overlay host: runs in the logged-on user session (Scheduled Task at logon).
 
 The SYSTEM service cannot draw windows on the user's desktop, so this
-small process owns the Tkinter UI and talks to the service only via the
-local state file / a loopback heartbeat. Phase 1 keeps it simple: it
-reads state.bin (via state.py) once a second and updates the countdown;
-lock / PIN handling is done by the service, which launches the LockScreen
-through this host when it writes a `lock_requested` marker file.
-Full IPC is a Phase 1.1 item; see README "Known limits".
+small process owns the Tkinter UI and talks to the service only through
+local files + a named pipe — it never reads state.bin (DPAPI/SYSTEM)
+and never sees the PIN hash:
+
+- Countdown: polls %ProgramData%\\AttentionTimeOS\\status.json once a
+  second (written by the service every tick). Fresh report -> countdown
+  (or 已暂停); missing/stale/malformed -> "剩余 --:--" placeholder,
+  never a stale number presented as current. See service_status.py.
+- Lock screen: polls lock.json once a second. Fresh "locked" marker ->
+  show the full-screen LockScreen; marker cleared -> dismiss it. The
+  lock itself is enforced by the service (Win+L + re-lock loop); the
+  file is only a UI signal, so dismissing the screen can never free
+  the session.
+- PIN unlock: the LockScreen sends the typed PIN over the named pipe
+  \\\\.\\pipe\\AttentionTimeOS to the service, which verifies it via
+  try_parent_pin (PBKDF2 + brute-force lockout) and replies
+  granted/denied/locked_out. See pin_pipe.py. Pipe unreachable ->
+  "服务未响应，请用家长账号登录或面板加时".
 """
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from display_state import default_display_state_path, monotonic_ms
+from overlay import CountdownOverlay, start_display_power_watcher
+from pin_pipe import query_lockout_status_via_pipe, verify_pin_via_pipe
+from service_status import (default_lock_path, default_lock_ui_path,
+                            default_status_path, load_lock_marker,
+                            load_service_status, lock_is_active,
+                            status_is_fresh, write_lock_ui_heartbeat)
+from winapi import WinApi
+
 
 def _base_dir() -> str:
     """Frozen (PyInstaller onefile): next to the .exe. Dev: next to source."""
@@ -21,19 +43,105 @@ def _base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-STATE_PATH = os.path.join(_base_dir(), "state.bin")
+STATUS_PATH = default_status_path()
+LOCK_PATH = default_lock_path()
+LOCK_UI_PATH = default_lock_ui_path()
+
+
+def pin_attempt_via_pipe(pin: str, verify_fn=verify_pin_via_pipe):
+    """One PIN attempt through the service pipe, mapped onto the
+    LockScreen on_pin contract: "granted" closes the screen, False
+    shows "PIN 不正确", "locked_out" refreshes the lockout UI,
+    "unavailable" shows the service-unreachable message. ``verify_fn``
+    is injectable for tests."""
+    try:
+        reply = verify_fn(pin)
+    except Exception:
+        return "unavailable"
+    if reply is None:
+        return "unavailable"
+    result = reply.get("result")
+    if result == "granted":
+        return "granted"
+    if result == "locked_out":
+        return "locked_out"
+    return False
+
+
+def lockout_status_via_pipe(query_fn=query_lockout_status_via_pipe):
+    """(locked, seconds_remaining) from the service, or (False, 0) if
+    the pipe is unreachable. Injectable for tests."""
+    try:
+        status = query_fn()
+    except Exception:
+        return False, 0
+    if status is None:
+        return False, 0
+    return bool(status[0]), max(0, int(status[1]))
+
+
+def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
+              lock_ui_path=None, pin_attempt_fn=None,
+              lockout_status_fn=None) -> None:
+    """One poll cycle: refresh the countdown from status.json, show /
+    dismiss the lock screen from lock.json, and report whether the
+    lock screen is up (lock-UI heartbeat) so the service's re-lock
+    loop pauses while the parent is typing the PIN. Pure enough to
+    unit test with a mocked overlay; never raises (a failed poll just
+    leaves the previous UI state, and the next second retries)."""
+    if pin_attempt_fn is None:
+        pin_attempt_fn = pin_attempt_via_pipe
+    if lockout_status_fn is None:
+        lockout_status_fn = lockout_status_via_pipe
+    try:
+        status = load_service_status(status_path)
+    except Exception:
+        status = None
+    try:
+        if status_is_fresh(status, now_mono_ms):
+            overlay.set_remaining(status["remaining_seconds"],
+                                  status["paused"])
+        else:
+            overlay.set_unknown()
+    except Exception:
+        pass
+    try:
+        marker = load_lock_marker(lock_path)
+    except Exception:
+        marker = None
+    try:
+        if lock_is_active(marker, now_mono_ms):
+            if not overlay.lock_shown:
+                overlay.show_lock(pin_attempt_fn,
+                                  lockout_status=lockout_status_fn)
+        elif overlay.lock_shown:
+            overlay.dismiss_lock()
+    except Exception:
+        pass
+    # Lock-UI heartbeat: tells the service the LockScreen is up, so its
+    # re-lock loop pauses while the parent types the PIN. Written every
+    # poll (1 s) reflecting the current state — when the overlay dies
+    # the heartbeat goes stale within 3 s and the service re-locks.
+    if lock_ui_path is not None:
+        try:
+            write_lock_ui_heartbeat(lock_ui_path,
+                                    shown=bool(overlay.lock_shown),
+                                    now_mono_ms=now_mono_ms)
+        except Exception:
+            pass
 
 
 def main() -> int:
     if os.name != "nt":
         print("overlay_host.py runs on Windows only.", file=sys.stderr)
         return 1
-    from overlay import CountdownOverlay
-    from state import StateStore
-    from winapi import WinApi
-
     api = WinApi()
-    store = StateStore(STATE_PATH)
+    # The display-power watcher is what makes 熄屏听 actually pause
+    # metering: it reports GUID_CONSOLE_DISPLAY_STATE changes to the
+    # shared file the SYSTEM service polls (see display_state.py). If
+    # it fails to start, the service falls back to "display ON"
+    # (fail closed) — metering keeps counting, never free time.
+    start_display_power_watcher(default_display_state_path())
 
     def on_screen_off():
         api.screen_off_mode()
@@ -44,12 +152,8 @@ def main() -> int:
     overlay = CountdownOverlay(on_screen_off, on_parent)
 
     def poll():
-        try:
-            st = store.load()
-            if st is not None:
-                overlay.set_remaining(st.remaining)
-        except Exception:
-            pass
+        poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,
+                  lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms())
         overlay.root.after(1000, poll)
 
     overlay.root.after(1000, poll)

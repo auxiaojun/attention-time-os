@@ -15,7 +15,19 @@ Build date: 2026-12-06. Target user: Charlie, 13. First device: Windows laptop.
   even if whitelisted audio is playing.
 - Screen OFF = the OS reports **ALL** displays off/sleep
   (`GUID_CONSOLE_DISPLAY_STATE`). **Brightness 0 is NOT screen off.**
-  External monitor still on = counts.
+  External monitor still on = counts. How it is actually observed
+  (2026-12-06 fix — the old in-memory flag was never updated by anything,
+  so the service always thought the screen was on): the user-session
+  overlay registers `WM_POWERBROADCAST` /
+  `RegisterPowerSettingNotification` for that GUID and writes every change
+  to `%ProgramData%\AttentionTimeOS\display_state.json`; the SYSTEM service
+  polls that file once a tick. Stale (>10 s), missing or corrupt reports
+  count as display ON (fail closed). Killing the overlay therefore cannot
+  grant free time — within 10 s the service reverts to counting. The
+  熄屏听 button powers ALL displays off through the OS (`SC_MONITORPOWER`),
+  which is what makes the notification fire for both the laptop screen
+  and the external monitor. Known limit: the file is user-writable by
+  design, so a user who finds it could forge "off" — see §7.
 - Windows audio whitelist: **LX Music** (screen-off only; screen-on listening
   still counts). Edited per-device in the parent panel / D1.
 - Only Charlie's Windows session is metered. Parent admin sessions are exempt:
@@ -36,11 +48,55 @@ Build date: 2026-12-06. Target user: Charlie, 13. First device: Windows laptop.
 - Warnings at **15 / 5 / 1 min** remaining + persistent bottom-right
   countdown overlay, with an explicit **熄屏听** button that powers all
   displays off (audio keeps playing, metering pauses).
+- Pause from the parent panel (see §6): **暂停计时** stops metering but
+  does **not** lock the computer — Charlie keeps using it, nothing is
+  deducted, no warnings fire, and the overlay shows 已暂停 with the frozen
+  remaining time. Per-day only: a new day always starts unpaused, so a
+  pause can never leak into tomorrow and silently eat a day. Takes effect
+  within ~60 s (next heartbeat); offline, the laptop keeps the last-known
+  pause state from `state.bin`. Add-time / lock still work while paused;
+  pausing does **not** unlock a machine that is already locked at 0.
 - Offline: keeps counting with the **monotonic clock only**
   (`GetTickCount64`, never the system clock). Offline lease: when online the
   server issues only **30 min** of local credit per device, renewed every
   minute while online; fully offline, the device locks when its lease is
   exhausted and reconciles actual usage on reconnect.
+- **Changing the system date/time gives no extra time (2026-12-06 fix).**
+  The pool day is anchored to (server NY date, server unix time, monotonic
+  ms) from the last heartbeat (`DayState.anchor_*` in `state.bin`); the day
+  advances only when monotonic elapsed time carries the anchor past NY
+  midnight, or when a heartbeat returns a newer server date. Moving the
+  system date offline is logged as a tamper warning and ignored. After a
+  reboot (monotonic clock resets) the anchor date is held until the next
+  heartbeat re-anchors from the server — fail closed, never a free day.
+  Changing the system time still needs admin (UAC) as a separate layer,
+  but it is no longer load-bearing.
+- **Safe Mode does not run unmetered (2026-12-06).** The installer
+  registers the `AttentionTimeOS` service under the SafeBoot Minimal +
+  Network keys, so the service also starts in Safe Mode (with and
+  without networking). The agent detects Safe Mode
+  (`GetSystemMetrics(SM_CLEANBOOT)`) and removes the first-heartbeat
+  lease grace there — a Safe Mode boot with no lease credit locks
+  instead of getting a free window. Safe Mode itself is NOT disabled
+  (recovery still works). In Safe Mode there is no overlay UI, so the
+  parent PIN cannot be typed on a lock screen there — unlock by logging
+  in as the parent (Switch User) or by adding time in the panel.
+- **Parent PIN brute-force lockout (2026-12-06).** 5 consecutive wrong
+  PINs lock PIN entry for 5 minutes, doubling per block (5 → 10 → 20 →
+  30 min, capped at 30 min). While locked out the lock screen shows a
+  countdown and the submit button is disabled; even the correct PIN is
+  rejected until the lockout ends. A correct PIN resets everything
+  immediately. The lockout persists in `state.bin` — restarting the
+  overlay or the agent does not clear it. The panel PIN-change path
+  (panel-password auth) is unaffected. Failed attempts never log the PIN.
+- **Version is visible everywhere (2026-12-06).** `version.py`
+  (`APP_VERSION`, this build: **0.2.1**) is the single source of truth —
+  whoever changes code bumps it in the SAME batch. It is shown in the
+  installer window title, on the countdown overlay (small text under the
+  countdown) and on the lock screen, sent on every heartbeat, stored per
+  device in D1, and shown in the parent panel's device table
+  ("笔记本版本 vX.Y.Z"; a device that never reported one shows
+  "未知（旧版）"). The previous released exe was effectively 0.1.0.
 - No earn-time mechanism.
 - Free stack only: Cloudflare Workers (sync API) + D1 + Pages. No paid service.
 
@@ -53,9 +109,9 @@ Build date: 2026-12-06. Target user: Charlie, 13. First device: Windows laptop.
   Phase 1 there is no exemption: all screen-on time counts, except
   screen-off audio. Do not assume a Windows lesson is free — if a Windows
   lesson must be exempt, that is a Phase 1.1 decision (foreground-window
-  allow-list + tab monitoring, see §7).
+  allow-list + tab monitoring, see §8).
 - **Xiaomi / iPad agents.** Not in this folder.
-- **Multi-monitor power-off detection by hardware button.** See §6.
+- **Multi-monitor power-off detection by hardware button.** See §7.
 
 ## 2. Architecture (text diagram)
 
@@ -66,6 +122,13 @@ Charlie's Windows laptop (SYSTEM service)
 │  core.py      pool math / lease / warnings / PIN hash    │
 │  winapi.py    GetTickCount64, display state,            │
 │               active user, LockWorkStation, SC_MONITORPOWER
+│               Safe Mode detect + SafeBoot registry      │
+│  display_state.py  display power report file (overlay → │
+│               service), GUID parse, fail-closed reads   │
+│  service_status.py  status.json + lock.json + lock-UI   │
+│               heartbeat (service → overlay), fail-closed │
+│  pin_pipe.py  named-pipe PIN verify (overlay → service) │
+│  version.py   APP_VERSION — single source of truth      │
 │  state.py     DayState, DPAPI-encrypted state.bin       │
 │  overlay.py   Tkinter countdown (bottom-right) +        │
 │               full-screen LockScreen (parent PIN)       │
@@ -75,15 +138,15 @@ Charlie's Windows laptop (SYSTEM service)
         ▼
 Cloudflare Worker (src/index.ts) + D1
   daily_pool / pool_adjustments / usage_events / leases
-  /devices /families /parent_actions /whitelist
+  /devices /families /parent_actions /whitelist /pause_state
   GET /pool · POST /heartbeat · POST /parent/add-time
-  POST /parent/lock · GET /parent/status
+  POST /parent/lock · POST /parent/pause · GET /parent/status
   GET /parent/settings · POST /parent/settings  (usernames, panel-editable)
         ▲
         │  HTTPS, X-Parent-Token (sessionStorage only)
 Parent panel (parent-panel/index.html, Cloudflare Pages)
   remaining pool · per-device usage · add/subtract time
-  lock now / unlock · daily-limit editor · whitelist view
+  lock now / unlock · pause / resume · daily-limit editor · whitelist view
 ```
 
 Anti-double-spend, in one line: the server only ever hands a device a
@@ -92,7 +155,7 @@ computed server-side from its own clock.
 
 ## 3. Install (parent, on the Windows laptop — run as Administrator)
 
-Prerequisites (needed from the user, see §8):
+Prerequisites (needed from the user, see §9):
 1. Charlie's exact Windows username, parent admin username. Charlie must be
    a **standard user** — install.ps1 refuses if he is in Administrators.
 2. A Cloudflare account (free). Deploy the Worker first:
@@ -174,8 +237,41 @@ remove local config/state — server history in D1 is untouched).
   PIN) and set a new PIN in the 修改家长 PIN card — no reinstall needed.
   Reinstalling also sets a new install-time PIN, but it is no longer the
   only way.
+- **Brute-force lockout:** 5 consecutive wrong PINs lock PIN entry for
+  5 minutes, doubling per block (5 → 10 → 20 → 30 min cap). While locked
+  out the lock screen shows "输错太多次，请 X 分钟后再试。" with a
+  countdown and the submit button disabled; even the correct PIN is
+  rejected until it ends. A correct PIN resets it. The lockout survives
+  overlay/agent restarts (persisted in `state.bin`) and day rollovers.
+  Changing the PIN in the panel while locked out still works (different
+  auth), but the new PIN also cannot be used until the lockout ends.
 
-## 6. Known limits (read before installing)
+## 6. Pause (parent panel) — stops the clock, does not lock
+
+- In the parent panel, the status card has a **暂停计时 / 恢复计时**
+  button (toggle) plus a status line (计时中 / 已暂停). The note under it
+  reads: "暂停只停计时，不锁电脑".
+- **What pause does:** the Windows agent stops deducting time
+  (`should_count` returns False while paused), fires no warnings, and
+  does not lock for time expiry. Charlie keeps using the computer
+  normally; the overlay shows **已暂停 · 剩余 HH:MM:SS** with the frozen
+  balance. Remote add-time and parent lock still work while paused.
+- **What pause does not do:** it does not lock the screen (that is the
+  separate 立即锁定 button / `POST /parent/lock`), and it does not unlock
+  a machine that is already locked at 0 — pausing only freezes the
+  remaining balance; an exhausted day still needs add-time or tomorrow.
+- **Scope:** per-day only. The flag is stored in D1 (`pause_state`, one
+  row per NY date; `POST /parent/pause {paused: bool}`, parent-token
+  auth). A new date has no row and therefore starts **unpaused** — a
+  pause can never leak into tomorrow and silently eat a day. The agent
+  adopts the flag on its next heartbeat (**within ~60 s, no reinstall**);
+  offline it keeps the last-known flag from its encrypted local
+  `state.bin` until it reconnects. Charlie has no pause control on the
+  laptop; pause can only be set and cleared from the panel.
+- **No duration:** it is a manual toggle until the parent resumes it (or
+  midnight resets it). There is no "pause for N minutes" setting.
+
+## 7. Known limits (read before installing)
 
 1. **External monitor powered off by its own button.** Windows may still
    report the display as attached even after its power button is pressed.
@@ -186,33 +282,59 @@ remove local config/state — server history in D1 is untouched).
    YouTube in a tab counts (correctly, as screen-on time), but the agent
    cannot tell *which* tab is playing. A lesson in a browser tab is not
    exempt on Windows in Phase 1.
-3. **Overlay IPC is minimal in Phase 1.** The countdown overlay reads
-   `state.bin` once a second; the lock overlay is launched by the service
-   through the overlay host. Killing the overlay process does not free the
-   session — the service still enforces Win+L + re-lock. A full named-pipe
-   IPC is Phase 1.1.
-4. **Service fallback.** Without NSSM the agent runs as a Scheduled Task as
+3. **Overlay ↔ service IPC (v0.2.1, production).** The service writes
+   `%ProgramData%\AttentionTimeOS\status.json` every tick (remaining,
+   paused, locked, date, agent_version — no sensitive data) and
+   `lock.json` as the lock signal; the user-session overlay polls both
+   once a second. A stale (>10 s) status shows "剩余 --:--", never a
+   stale countdown. The parent PIN is verified over the named pipe
+   `\\.\pipe\AttentionTimeOS` by the service's `try_parent_pin`
+   (PBKDF2 + brute-force lockout); the overlay never sees the PIN
+   hash and the plaintext PIN is never written to a file. Pipe
+   unreachable → the lock screen shows "服务未响应，请用家长账号登录
+   或面板加时". While the lock screen is up, the overlay writes a
+   `lock_ui.json` heartbeat once a second and the service's re-lock
+   loop pauses, so the parent has time to type the PIN after Charlie
+   unlocks the workstation; killing the overlay stops the heartbeat
+   and the re-lock resumes within ~4 s. The lock itself is still
+   enforced by Win+L + re-lock — the files and the pipe are UI
+   signals only, never the enforcement.
+4. **Display-state file is user-writable by design.** The overlay (user
+   session) must be able to write
+   `%ProgramData%\AttentionTimeOS\display_state.json`, so a user who
+   finds the file could forge `{"on": false}` and pause metering. That
+   takes knowing the undocumented location + format, and it is NOT a
+   lock bypass (a locked machine stays locked). The proper hardening is
+   a service-side WinSta0 power watcher (Phase 1.1, see §8) that needs
+   no shared file.
+5. **Service fallback.** Without NSSM the agent runs as a Scheduled Task as
    SYSTEM. It still cannot be stopped by a standard user, but it is more
-   visible in Task Scheduler than a service.
-5. **iPad / Xiaomi do not share the pool yet.** Until their agents exist,
+   visible in Task Scheduler than a service — and a task does NOT run in
+   Safe Mode, so the Safe Mode protection only applies to the service
+   path (the exe installer always bundles NSSM, so this is the fallback
+   only).
+6. **iPad / Xiaomi do not share the pool yet.** Until their agents exist,
    time spent on those devices is not deducted from this pool. Do not treat
    the panel total as the whole household total until Phase 2.
-6. **Token-only auth.** Anyone with the parent token can change the pool.
+7. **Token-only auth.** Anyone with the parent token can change the pool.
    Keep tokens in the parent's password manager; rotate by updating the
    hash rows in D1 if one leaks.
 
-## 7. Phase 1.1 candidates (not built)
+## 8. Phase 1.1 candidates (not built)
 
+- Service-side WinSta0 power watcher: a hidden window on the interactive
+  window station owned by the SYSTEM service, receiving
+  GUID_CONSOLE_DISPLAY_STATE directly — removes the shared display-state
+  file and its forgery caveat (§7.4).
+- Named-pipe IPC between service and overlay; overlay warnings that cannot
+  be dismissed by Charlie; showing the LockScreen (with PIN entry +
+  lockout countdown) in production service mode, not just interactive runs.
 - Foreground-window + browser-tab monitoring (extension reporting the active
   tab URL) and a Windows courseware allow-list, with the strict rule from
   requirements §6 (sole visible window, no split-screen / PiP / background
   video).
-- Named-pipe IPC between service and overlay; overlay warnings that cannot
-  be dismissed by Charlie.
-- Parent-panel whitelist editing (currently SQL only) and per-device
-  sub-quotas for iPad.
 
-## 8. What is needed from the user before install
+## 9. What is needed from the user before install
 
 - Charlie's exact Windows username; parent admin username — as INITIAL
   values only (see §4: both are editable later in the parent panel).
@@ -221,7 +343,7 @@ remove local config/state — server history in D1 is untouched).
 - A Cloudflare account (free) — or confirmation that one already exists.
 - The parent PIN (chosen at install time, not sent in chat).
 
-## 9. Files
+## 10. Files
 
 ```
 windows-phase1/
@@ -229,9 +351,19 @@ windows-phase1/
   TESTING.md                 what was verified on Linux vs must-verify on Windows
   cloudflare/
     wrangler.toml  schema.sql  src/index.ts  README.md
+    tests/worker-pause-test.mjs  worker-pin-test.mjs  worker-version-test.mjs
   windows-agent/
     agent.py  core.py  winapi.py  state.py  overlay.py  overlay_host.py
+    display_state.py  service_status.py  pin_pipe.py  version.py
+    setup_gui.py
     config.json.example  install.ps1  uninstall.ps1
-    tests/test_core.py
+    tests/test_core.py  tests/test_display.py  tests/test_ipc.py
   parent-panel/index.html
 ```
+
+Version rule: **whoever changes code bumps `windows-agent/version.py`
+`APP_VERSION` in the SAME batch** — the installer, overlay, lock screen
+and panel all read from that one value, so the user can always see which
+build is running. The current build is **v0.2.1** (includes PIN change,
+date anchor, Pause, Safe Mode, PIN lockout, display monitoring, and the
+production countdown/lock IPC: status.json + named-pipe PIN unlock).

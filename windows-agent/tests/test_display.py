@@ -1,0 +1,229 @@
+"""Unit tests for the real multi-display monitoring (2026-12-06 fix),
+SafeBoot registration payload, and the overlay version/lockout UI.
+
+Run on Linux:  python3 -m unittest discover -s tests -v
+Nothing here touches a real Windows machine: the power-notification
+payload is parsed from raw bytes, the display-state file is exercised
+in a temp dir, and the Tkinter overlay is exercised with mocks (no
+display server). The ctypes watcher thread itself cannot run on Linux;
+its Windows-only wiring is covered by the real-laptop checklist in
+TESTING.md (both-screens-off test, overlay-kill fail-closed test).
+"""
+import os
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
+                           DISPLAY_STATE_STALE_MS,
+                           display_on_from_report, guid_string_to_bytes,
+                           load_display_report, parse_console_display_state,
+                           read_display_on, write_display_state)
+from version import APP_VERSION
+from winapi import safeboot_entries, register_safe_boot, unregister_safe_boot
+
+
+class TestGuidBytes(unittest.TestCase):
+    def test_guid_string_to_bytes_matches_constant(self):
+        self.assertEqual(
+            guid_string_to_bytes("{6FE69556-704A-47A0-8F24-C28D936FDA47}"),
+            CONSOLE_DISPLAY_STATE_GUID_BYTES)
+        # In-memory GUID layout: Data1/2/3 little-endian, Data4 as-is.
+        self.assertEqual(CONSOLE_DISPLAY_STATE_GUID_BYTES.hex(),
+                         "5695e66f4a70a0478f24c28d936fda47")
+
+    def test_guid_string_to_bytes_rejects_malformed(self):
+        for bad in ("", "6FE69556", "{6FE69556-704A-47A0-8F24}",
+                    "6FE69556-704A-47A0-8F24-C28D936FDA4Z",
+                    "{6FE69556-704A-47A0-8F24-C28D936FDA47}extra"):
+            with self.assertRaises(ValueError, msg=bad):
+                guid_string_to_bytes(bad)
+
+
+class TestParseConsoleDisplayState(unittest.TestCase):
+    def _payload(self, value):
+        import struct
+        return struct.pack("<I", value)
+
+    def test_off_on_dimmed(self):
+        g = CONSOLE_DISPLAY_STATE_GUID_BYTES
+        self.assertIs(parse_console_display_state(g, self._payload(0)), False)
+        self.assertIs(parse_console_display_state(g, self._payload(1)), True)
+        # Dimmed (2): screen still visible -> ON (fail closed).
+        self.assertIs(parse_console_display_state(g, self._payload(2)), True)
+
+    def test_wrong_guid_or_bad_data_returns_none(self):
+        g = CONSOLE_DISPLAY_STATE_GUID_BYTES
+        other = bytes([0] * 16)
+        self.assertIsNone(parse_console_display_state(other, self._payload(0)))
+        self.assertIsNone(parse_console_display_state(g, b""))        # too short
+        self.assertIsNone(parse_console_display_state(g, self._payload(3)))  # unknown value
+        self.assertIsNone(parse_console_display_state(g, self._payload(0xFFFFFFFF)))
+        self.assertIsNone(parse_console_display_state(b"short", self._payload(0)))
+        self.assertIsNone(parse_console_display_state(None, self._payload(0)))
+
+
+class TestDisplayStateFile(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "display_state.json")
+
+    def test_roundtrip_fresh_off_and_on(self):
+        write_display_state(self.path, False, 100_000)
+        self.assertFalse(read_display_on(self.path, 100_000))
+        self.assertFalse(read_display_on(self.path, 100_000 + 9_999))
+        write_display_state(self.path, True, 200_000)
+        self.assertTrue(read_display_on(self.path, 200_000))
+
+    def test_stale_missing_corrupt_all_count_as_on(self):
+        # Missing file.
+        self.assertTrue(read_display_on(self.path, 100_000))
+        # Stale report (older than 10 s).
+        write_display_state(self.path, False, 100_000)
+        self.assertTrue(read_display_on(
+            self.path, 100_000 + DISPLAY_STATE_STALE_MS + 1))
+        # Monotonic reset (reboot): age goes negative -> stale -> ON.
+        self.assertTrue(read_display_on(self.path, 5_000))
+        # Corrupt JSON / wrong types.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertTrue(read_display_on(self.path, 100_000))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"on": "yes", "monotonic_ms": 100000}')
+        self.assertTrue(read_display_on(self.path, 100_000))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"on": false}')
+        self.assertTrue(read_display_on(self.path, 100_000))  # missing monotonic_ms
+        # load_display_report distinguishes malformed (None) from real.
+        self.assertIsNone(load_display_report(self.path))
+        write_display_state(self.path, False, 100_000)
+        report = load_display_report(self.path)
+        self.assertEqual(report, {"monotonic_ms": 100_000, "on": False})
+        self.assertFalse(display_on_from_report(report, 100_000))
+        self.assertTrue(display_on_from_report(None, 100_000))
+
+    def test_write_is_atomic_and_replaces(self):
+        write_display_state(self.path, True, 1)
+        write_display_state(self.path, False, 2)
+        self.assertFalse(read_display_on(self.path, 2))
+        # No stray temp file left behind.
+        self.assertEqual(os.listdir(self.tmp), ["display_state.json"])
+
+
+class TestSafeBootEntries(unittest.TestCase):
+    def test_entries_for_attention_time_os(self):
+        entries = safeboot_entries("AttentionTimeOS")
+        self.assertEqual(entries, [
+            (r"SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\AttentionTimeOS",
+             "Service"),
+            (r"SYSTEM\CurrentControlSet\Control\SafeBoot\Network\AttentionTimeOS",
+             "Service"),
+        ])
+
+    def test_bad_service_name_rejected(self):
+        for bad in ("", "a/b", "..\\x", "a b", "a;b", None, 123):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                safeboot_entries(bad)
+
+    def test_register_unregister_noop_off_windows(self):
+        # On Linux there is no registry: both report False and never raise.
+        self.assertFalse(register_safe_boot("AttentionTimeOS"))
+        self.assertFalse(unregister_safe_boot("AttentionTimeOS"))
+
+
+class TestOverlayVersionAndLockout(unittest.TestCase):
+    """Overlay rendering with Tkinter mocked (no display server needed):
+    the countdown shows the version, the lock screen shows the version
+    and enforces the lockout UI (button disabled + countdown message)."""
+
+    def _mock_tk(self):
+        """Patch overlay.tk with MagicMocks; return (module, tk_mock)."""
+        import overlay
+        tk_mock = mock.MagicMock()
+        # winfo_screenwidth/height must return ints (geometry math).
+        tk_mock.Tk.return_value.winfo_screenwidth.return_value = 1920
+        tk_mock.Tk.return_value.winfo_screenheight.return_value = 1080
+        return overlay, tk_mock
+
+    def test_countdown_shows_version(self):
+        overlay, tk_mock = self._mock_tk()
+        with mock.patch.object(overlay, "tk", tk_mock):
+            ov = overlay.CountdownOverlay(lambda: None, lambda: None)
+        # Labels are constructed as Label(root, text=..., ...): collect
+        # the kwargs text values.
+        texts = []
+        for call in tk_mock.Label.call_args_list:
+            kwargs = call.kwargs
+            if "text" in kwargs:
+                texts.append(kwargs["text"])
+        self.assertIn(f"v{APP_VERSION}", texts)
+        self.assertEqual(APP_VERSION, "0.2.1")
+        self.assertIsNotNone(ov.version_label)
+
+    def test_lock_screen_shows_version_and_lockout_ui(self):
+        overlay, tk_mock = self._mock_tk()
+        # Entry.get() returns "" (no PIN typed); msg.cget returns "".
+        entry_mock = tk_mock.Entry.return_value
+        entry_mock.get.return_value = ""
+        msg_mock = tk_mock.Label.return_value
+        msg_mock.cget.return_value = ""
+        with mock.patch.object(overlay, "tk", tk_mock):
+            # Not locked out: submit with empty PIN calls on_pin, shows error.
+            calls = []
+            lock = overlay.LockScreen(lambda pin: calls.append(pin) or False,
+                                      lockout_status=lambda: (False, 0))
+            lock._submit()
+            self.assertEqual(calls, [""])
+            # Now locked out: submit must NOT call on_pin, button disabled.
+            calls.clear()
+            lock2 = overlay.LockScreen(lambda pin: calls.append(pin) or True,
+                                       lockout_status=lambda: (True, 299))
+            lock2._submit()
+            self.assertEqual(calls, [])
+            # The lockout message is set via msg.config(text=...), not via
+            # a Label constructor kwarg; the version is a constructor kwarg.
+            config_texts = [c.kwargs.get("text", "")
+                            for c in msg_mock.config.call_args_list]
+            self.assertTrue(any("输错太多次" in t for t in config_texts))
+            texts = [c.kwargs.get("text", "")
+                     for c in tk_mock.Label.call_args_list]
+            self.assertTrue(any("v0.2.1" in t for t in texts))
+
+    def test_format_lockout_message(self):
+        from overlay import format_lockout_message
+        self.assertEqual(format_lockout_message(300), "输错太多次，请 5 分钟后再试。")
+        self.assertEqual(format_lockout_message(61), "输错太多次，请 2 分钟后再试。")
+        self.assertEqual(format_lockout_message(60), "输错太多次，请 1 分钟后再试。")
+        self.assertEqual(format_lockout_message(59), "输错太多次，请 59 秒后再试。")
+        self.assertEqual(format_lockout_message(0), "输错太多次，请 0 秒后再试。")
+
+    def test_watcher_on_setting_writes_off_and_on(self):
+        import struct
+        import tempfile
+        import overlay
+        tmp = tempfile.mkdtemp()
+        watcher = overlay.DisplayPowerWatcher(
+            os.path.join(tmp, "display_state.json"))
+        g = CONSOLE_DISPLAY_STATE_GUID_BYTES
+        # "off" notification -> fresh report says off.
+        watcher._on_setting(g, struct.pack("<I", 0))
+        report = load_display_report(watcher.report_path)
+        self.assertIsNotNone(report)
+        self.assertIs(report["on"], False)
+        self.assertFalse(display_on_from_report(report, report["monotonic_ms"]))
+        # "on" notification -> fresh report says on.
+        watcher._on_setting(g, struct.pack("<I", 1))
+        report = load_display_report(watcher.report_path)
+        self.assertIs(report["on"], True)
+        self.assertTrue(display_on_from_report(report, report["monotonic_ms"]))
+        # Unknown GUID / malformed payload -> no write at all.
+        before = load_display_report(watcher.report_path)
+        watcher._on_setting(bytes([0] * 16), struct.pack("<I", 0))
+        self.assertEqual(load_display_report(watcher.report_path), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

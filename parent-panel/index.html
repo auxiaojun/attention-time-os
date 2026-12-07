@@ -38,6 +38,9 @@
     <div class="big" id="remaining">--:--</div>
     <div class="muted" id="poolDetail"></div>
     <div id="lockState"></div>
+    <div id="pauseState"></div>
+    <p><button id="pauseBtn">暂停计时</button> <span id="pauseMsg" class="muted"></span></p>
+    <p class="muted">暂停只停计时，不锁电脑；午夜新的一天自动恢复计时。暂停期间电脑照常用，不扣时间。</p>
   </div>
 
   <div class="card">
@@ -69,8 +72,9 @@
 
   <div class="card">
     <h2>今日各设备用量</h2>
-    <table><thead><tr><th>设备</th><th>平台</th><th>已用</th><th>最后在线</th></tr></thead>
+    <table><thead><tr><th>设备</th><th>平台</th><th>版本</th><th>已用</th><th>最后在线</th></tr></thead>
     <tbody id="devicesBody"></tbody></table>
+    <p class="muted">版本是笔记本上报的安装包版本（v0.2.0 起上报）。显示“未知（旧版）”说明那台电脑还是 0.2.0 之前的安装包，需要重装新版。</p>
   </div>
 
   <div class="card">
@@ -103,6 +107,7 @@ const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600),
   return h ? `${h}:${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}`; };
 let base = (window.ATO_CONFIG && window.ATO_CONFIG.workerUrl || '').trim().replace(/\/$/, '');
 let token = '';
+let pausedNow = false;
 const BACKEND_NOT_DEPLOYED = '后端还没部署，登录会失败 — 先按 cloudflare/README.md 部署 Worker，拿到 Worker 地址填进面板的 config.js 再重新部署面板。';
 if (!base) { const n = document.getElementById('backendNotice'); if (n) n.hidden = false; }
 
@@ -118,13 +123,16 @@ async function refresh() {
   $('remaining').textContent = fmt(d.pool.remaining_seconds);
   $('poolDetail').textContent = `基础 ${d.pool.base_seconds/60} 分钟 · 调整 ${d.pool.adjustments_seconds/60} 分钟 · 已用 ${d.pool.consumed_seconds/60} 分钟`;
   $('lockState').textContent = d.pool.locked ? '状态：家长已强制锁定' : '状态：正常';
+  pausedNow = !!d.pool.paused;
+  $('pauseState').textContent = pausedNow ? '计时状态：已暂停（只停计时，不锁电脑）' : '计时状态：计时中';
+  $('pauseBtn').textContent = pausedNow ? '恢复计时' : '暂停计时';
   if (d.settings) {
     if (d.settings.charlie_username) $('charlieUsername').value = d.settings.charlie_username;
     if (Array.isArray(d.settings.parent_usernames)) $('parentUsernames').value = d.settings.parent_usernames.join(', ');
   }
   const usedById = Object.fromEntries((d.per_device||[]).map(x => [x.device_id, x.s]));
   $('devicesBody').innerHTML = (d.devices||[]).map(x =>
-    `<tr><td>${x.label || x.device_id}</td><td>${x.platform}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="4">暂无设备</td></tr>';
+    `<tr><td>${x.label || x.device_id}</td><td>${x.platform}</td><td>${x.agent_version ? 'v' + x.agent_version : '未知（旧版）'}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="5">暂无设备</td></tr>';
   $('whitelistBody').innerHTML = (d.whitelist||[]).map(x =>
     `<tr><td>${x.device_id}</td><td>${x.app_label || x.app_id}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
   $('actionsBody').innerHTML = (d.recent_actions||[]).map(x =>
@@ -183,6 +191,16 @@ $('addTimeBtn').onclick = async () => {
   catch (e) { alert(e.message); }
 };
 $('lockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: true }) }); await refresh(); } catch (e) { alert(e.message); } };
+$('pauseBtn').onclick = async () => {
+  const msg = $('pauseMsg');
+  const target = !pausedNow;
+  msg.textContent = '保存中…';
+  try {
+    await api('/parent/pause', { method: 'POST', body: JSON.stringify({ paused: target }) });
+    await refresh();
+    msg.textContent = target ? '已暂停。电脑约 60 秒内停止计时，不锁电脑；午夜自动恢复。' : '已恢复计时。电脑约 60 秒内继续计时。';
+  } catch (e) { msg.textContent = '保存失败：' + e.message; }
+};
 $('unlockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: false }) }); await refresh(); } catch (e) { alert(e.message); } };
 $('limitBtn').onclick = async () => {
   // Phase 1: "set today's limit" = one adjustment bringing base+adjustments to the target.

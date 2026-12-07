@@ -11,6 +11,13 @@
 // the device in the heartbeat settings. The panel never receives the
 // hash (GET /parent/status returns usernames only).
 //
+// Pause (POST /parent/pause {paused: bool}): stops metering only — the
+// computer stays usable, this is NOT a lock. Per-day, stored in the
+// pause_state table keyed by NY date; a new day starts unpaused.
+// /pool, /heartbeat and /parent/status all report paused for the
+// current date; the agent adopts it on its next heartbeat (~60 s) and
+// keeps its last-known value while offline.
+//
 // Time rules (confirmed 2026-12-06):
 // - Pool day is America/New_York calendar date, reset at midnight NY time.
 // - Default base: Mon-Fri 90 min, Sat-Sun 180 min (admin-adjustable in D1).
@@ -93,6 +100,87 @@ async function savePin(env: Env, pin: PinSettings, nowSec: number): Promise<void
     "INSERT INTO pin_settings (family_id, pin_salt_hex, pin_hash_hex, updated_at) VALUES ('family-1', ?, ?, ?) " +
     "ON CONFLICT(family_id) DO UPDATE SET pin_salt_hex = excluded.pin_salt_hex, pin_hash_hex = excluded.pin_hash_hex, updated_at = excluded.updated_at",
   ).bind(pin.pin_salt_hex, pin.pin_hash_hex, nowSec).run();
+}
+
+// ---- Pause ----
+// Per-day pause flag: parent-only, stored in pause_state keyed by NY
+// date. A row exists only after the parent pauses that day; absence
+// means unpaused, and a new date therefore always starts unpaused — a
+// pause can never leak into tomorrow. Same self-healing pattern as
+// pin_settings: the table is created on first use, so a live database
+// created before Pause works without a manual migration (running
+// schema.sql once is still the supported migration path).
+async function getPaused(env: Env, date: string): Promise<boolean> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT paused FROM pause_state WHERE date = ?",
+    ).bind(date).first<{ paused: number }>();
+    return row !== null && row.paused === 1;
+  } catch {
+    // Table does not exist yet on a database created before Pause.
+    return false;
+  }
+}
+
+async function setPaused(env: Env, date: string, paused: boolean, nowSec: number): Promise<void> {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS pause_state (date TEXT PRIMARY KEY, paused INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  ).run();
+  await env.DB.prepare(
+    "INSERT INTO pause_state (date, paused, updated_at) VALUES (?, ?, ?) " +
+    "ON CONFLICT(date) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at",
+  ).bind(date, paused ? 1 : 0, nowSec).run();
+}
+
+// ---- Agent version (2026-12-06) ----
+// The Windows agent sends agent_version on every heartbeat
+// (version.py APP_VERSION, single source of truth). The Worker stores
+// it on the devices row so the parent panel can show which build is
+// actually running on the laptop ("笔记本版本 vX.Y.Z"); a device that
+// never reported one (old exe) shows "未知（旧版）". This is telemetry
+// only: a missing/invalid version never fails the heartbeat, and the
+// column is added self-healing (ALTER on first use) so a live database
+// created before v0.2.0 works without a manual migration — running
+// schema.sql once is still the supported migration path.
+const VERSION_RE = /^\d+\.\d+\.\d+$/;
+
+async function recordDeviceVersion(env: Env, deviceId: string,
+                                   version: unknown, nowSec: number): Promise<void> {
+  if (typeof version !== "string" || !VERSION_RE.test(version) || version.length > 32) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE devices SET agent_version = ?, last_seen_at = ? WHERE device_id = ?",
+    ).bind(version, nowSec, deviceId).run();
+  } catch {
+    try {
+      await env.DB.prepare(
+        "ALTER TABLE devices ADD COLUMN agent_version TEXT",
+      ).run();
+      await env.DB.prepare(
+        "UPDATE devices SET agent_version = ?, last_seen_at = ? WHERE device_id = ?",
+      ).bind(version, nowSec, deviceId).run();
+    } catch {
+      // Telemetry must never break the heartbeat: give up silently.
+      // The panel then shows "未知（旧版）" for this device.
+    }
+  }
+}
+
+async function listDevices(env: Env): Promise<Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null }>> {
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT device_id, platform, label, last_seen_at, agent_version FROM devices ORDER BY device_id",
+    ).all();
+    return (rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null }>;
+  } catch {
+    // Database predates the agent_version column: fall back to the old
+    // select and report null (panel shows "未知（旧版）").
+    const rows = await env.DB.prepare(
+      "SELECT device_id, platform, label, last_seen_at FROM devices ORDER BY device_id",
+    ).all();
+    return ((rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null }>).map(
+      (r) => ({ ...r, agent_version: null }));
+  }
 }
 
 // Settings payload sent to the DEVICE (heartbeat / pool). Includes the PIN
@@ -210,6 +298,7 @@ interface PoolState {
   consumed_seconds: number;
   remaining_seconds: number;
   locked: boolean;
+  paused: boolean;  // parent paused metering today (computer stays usable)
 }
 
 async function poolState(env: Env, date: string): Promise<PoolState> {
@@ -231,6 +320,7 @@ async function poolState(env: Env, date: string): Promise<PoolState> {
     date, base_seconds: base, adjustments_seconds: adjustments,
     consumed_seconds: consumed, remaining_seconds: remaining,
     locked: (pool?.locked ?? 0) === 1,
+    paused: await getPaused(env, date),
   };
 }
 
@@ -257,6 +347,7 @@ export default {
         const body = await req.json() as {
           device_id?: string; used_seconds?: number; display_on?: boolean;
           monotonic_ms?: number; lease_id?: number | null;
+          agent_version?: unknown;
         };
         const deviceId = body.device_id ?? "";
         if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
@@ -280,6 +371,11 @@ export default {
           ).bind(nowSec, deviceId).run();
         }
         const fresh = await poolState(env, date);
+
+        // Agent version (telemetry): record which build is running so
+        // the panel can show it. Never affects billing; failures are
+        // swallowed inside recordDeviceVersion.
+        await recordDeviceVersion(env, deviceId, body.agent_version, nowSec);
 
         // 2) Lease: reuse a live lease if it still has credit and time left,
         //    otherwise issue a new one capped at remaining pool / lease size.
@@ -312,6 +408,7 @@ export default {
         return json({
           ok: true, date, remaining_seconds: fresh.remaining_seconds,
           consumed_seconds: fresh.consumed_seconds, locked: fresh.locked,
+          paused: fresh.paused,
           lease_id: leaseId, lease_remaining_seconds: leaseRemaining,
           lease_expires_at: leaseExpiresAt,
           server_time_unix: nowSec,
@@ -347,6 +444,26 @@ export default {
         await env.DB.prepare(
           "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
         ).bind(d, body.locked ? "lock" : "unlock", "", nowSec).run();
+        return json({ ok: true, ...(await poolState(env, d)) });
+      }
+
+      // ---- POST /parent/pause { paused } ----
+      // Pause = metering stops, computer stays usable. This is NOT a lock:
+      // no Win+L, no lock overlay. Per-day: stored in pause_state for the
+      // current NY date; a new date has no row and therefore starts
+      // unpaused. The agent adopts the flag on its next heartbeat (~60 s);
+      // offline it keeps its last-known flag. Remote add-time / lock still
+      // work while paused. A machine already locked (balance 0) is NOT
+      // unlocked by pausing — pause only freezes the remaining balance.
+      if (path === "/parent/pause" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { date?: string; paused?: unknown };
+        const d = body.date ?? todayNY(now);
+        if (typeof body.paused !== "boolean") return err("paused must be a boolean");
+        await setPaused(env, d, body.paused, nowSec);
+        await env.DB.prepare(
+          "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
+        ).bind(d, body.paused ? "pause" : "resume", "", nowSec).run();
         return json({ ok: true, ...(await poolState(env, d)) });
       }
 
@@ -401,9 +518,7 @@ export default {
       if (path === "/parent/status" && req.method === "GET") {
         if (!(await requireParent(env, req))) return err("unauthorized", 401);
         const state = await poolState(env, date);
-        const devices = await env.DB.prepare(
-          "SELECT device_id, platform, label, last_seen_at FROM devices ORDER BY device_id",
-        ).all();
+        const devices = await listDevices(env);
         const perDevice = await env.DB.prepare(
           "SELECT device_id, COALESCE(SUM(used_seconds), 0) AS s FROM usage_events WHERE date = ? GROUP BY device_id",
         ).bind(date).all<{ device_id: string; s: number }>();
@@ -413,7 +528,7 @@ export default {
         const actions = await env.DB.prepare(
           "SELECT action, detail, created_at FROM parent_actions WHERE date = ? ORDER BY id DESC LIMIT 20",
         ).bind(date).all();
-        return json({ ok: true, pool: state, settings: await getSettings(env), devices: devices.results ?? [], per_device: perDevice.results ?? [], whitelist: whitelist.results ?? [], recent_actions: actions.results ?? [] });
+        return json({ ok: true, pool: state, settings: await getSettings(env), devices, per_device: perDevice.results ?? [], whitelist: whitelist.results ?? [], recent_actions: actions.results ?? [] });
       }
 
       return err("not found", 404);

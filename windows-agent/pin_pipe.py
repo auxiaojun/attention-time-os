@@ -1,0 +1,497 @@
+"""Named-pipe IPC between the SYSTEM service and the user-session overlay.
+
+THE BUG THIS FIXES (2026-12-06, three-pass review of v0.2.0): in
+service mode agent.overlay is None and there was no IPC at all, so the
+full-screen LockScreen with PIN entry never appeared in production.
+Only Win+L + the re-lock loop enforced the lock, and the parent could
+only unlock via Switch User or panel add-time. The user explicitly
+wants PIN unlock on the laptop.
+
+DESIGN (security first):
+- Pipe: \\\\.\\pipe\\AttentionTimeOS, message mode, one client at a time.
+  SDDL DACL: Builtin Users may read+write (connect + talk), SYSTEM and
+  Builtin Admins have full control. Charlie (a standard user) CAN
+  connect — that is the point — but the pipe only ever carries one
+  thing: a PIN attempt in, a granted/denied/locked_out verdict out.
+- PIN VERIFICATION HAPPENS ONLY IN THE SERVICE. The overlay never sees
+  the PIN salt/hash (they live in config.json, SYSTEM + Admins only)
+  and the plaintext PIN is never written to any file. The overlay
+  sends the typed PIN over the pipe; the service runs it through the
+  SAME try_parent_pin choke point as the in-process overlay (PBKDF2
+  verify + the 5-attempt brute-force lockout), and replies with a
+  verdict. A correct verdict makes the service clear the lock itself;
+  the overlay then sees lock.json clear and dismisses the screen.
+- LOCKOUT RULE (decided here, documented): an attempt made WHILE
+  locked out is rejected WITHOUT calling verify and WITHOUT touching
+  the lockout timer — spamming attempts during a lockout cannot extend
+  it forever. A malformed PIN (not 4-8 ASCII digits) is rejected
+  locally by the client without a round trip and does NOT count as a
+  failed attempt (it is a typo, not a guess).
+- FAILURE MODES: pipe unavailable (service down) -> the client gets
+  None and the LockScreen shows "服务未响应，请用家长账号登录或面板
+  加时"; the Win+L lock still stands. A client that connects and
+  never sends is bounded: the server aborts the connection after
+  10 s, so one stuck client cannot hold the pipe forever.
+- Off Windows every transport call is a safe no-op (server start
+  returns False, client returns None); the pure protocol functions
+  (build/parse/decide/handle) are platform-independent and unit-tested
+  on Linux.
+"""
+from __future__ import annotations
+
+import json
+import re as _re
+import threading
+import time
+
+PIPE_NAME = r"\\.\pipe\AttentionTimeOS"
+
+# SDDL: BU (Builtin Users) read+write, SY + BA full control. The
+# service (SYSTEM) creates the pipe; the overlay (Charlie, standard
+# user) connects as BU.
+PIPE_SDDL = "D:(A;;GRGW;;;BU)(A;;GA;;;SY)(A;;GA;;;BA)"
+
+MAX_REQUEST_BYTES = 1024
+CONNECTION_TIMEOUT_S = 10.0  # a connected-but-silent client is aborted
+
+_PIN_RE = _re.compile(r"^[0-9]{4,8}$")  # ASCII digits only (cf. core)
+
+
+# ----------------------------------------------------------------------
+# Pure protocol (platform-independent, unit-tested)
+# ----------------------------------------------------------------------
+
+def build_pin_request(pin: str) -> bytes:
+    """Encode a verify request. Raises ValueError on a malformed PIN."""
+    if not isinstance(pin, str) or _PIN_RE.match(pin) is None:
+        raise ValueError("PIN must be 4-8 ASCII digits")
+    return (json.dumps({"action": "verify", "pin": pin},
+                       sort_keys=True) + "\n").encode()
+
+
+def build_lockout_request() -> bytes:
+    """Encode a lockout-status query."""
+    return (json.dumps({"action": "lockout_status"},
+                       sort_keys=True) + "\n").encode()
+
+
+def parse_pin_request(data: bytes) -> dict | None:
+    """Decode + validate one request. Returns {"action", "pin"?} or None
+    for anything malformed (bad JSON, wrong types, bad PIN format,
+    unknown action, oversize). A malformed request never counts as a
+    failed PIN attempt."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_REQUEST_BYTES:
+        return None
+    try:
+        obj = json.loads(bytes(data).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    action = obj.get("action")
+    if action == "lockout_status":
+        if set(obj.keys()) != {"action"}:
+            return None
+        return {"action": "lockout_status"}
+    if action == "verify":
+        if set(obj.keys()) != {"action", "pin"}:
+            return None
+        pin = obj.get("pin")
+        if not isinstance(pin, str) or _PIN_RE.match(pin) is None:
+            return None
+        return {"action": "verify", "pin": pin}
+    return None
+
+
+def build_pin_reply(result: str, lockout_seconds: int = 0,
+                    locked: bool = False) -> bytes:
+    """Encode one reply. ``result`` is one of granted / denied /
+    locked_out / lockout_status."""
+    return (json.dumps({"result": result,
+                        "lockout_seconds": max(0, int(lockout_seconds)),
+                        "locked": bool(locked)},
+                       sort_keys=True) + "\n").encode()
+
+
+def parse_pin_reply(data: bytes) -> dict | None:
+    """Decode + validate one reply. None on anything malformed."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_REQUEST_BYTES:
+        return None
+    try:
+        obj = json.loads(bytes(data).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if set(obj.keys()) != {"result", "lockout_seconds", "locked"}:
+        return None
+    if obj["result"] not in ("granted", "denied", "locked_out",
+                             "lockout_status"):
+        return None
+    if not isinstance(obj["lockout_seconds"], int) or isinstance(
+            obj["lockout_seconds"], bool) or obj["lockout_seconds"] < 0:
+        return None
+    if not isinstance(obj["locked"], bool):
+        return None
+    return obj
+
+
+def decide_pin_reply(verified: bool, locked: bool,
+                     lockout_seconds: int) -> dict:
+    """Map (verify outcome, lockout state) to a reply dict. Pure."""
+    if verified:
+        return {"result": "granted", "lockout_seconds": 0, "locked": False}
+    if locked:
+        return {"result": "locked_out",
+                "lockout_seconds": max(0, int(lockout_seconds)),
+                "locked": True}
+    return {"result": "denied", "lockout_seconds": 0, "locked": False}
+
+
+def handle_pin_request(data: bytes, verify_fn, lockout_status_fn) -> bytes:
+    """Serve one request (server side). ``verify_fn(pin) -> bool`` is
+    the choke point (Agent.try_parent_pin: PBKDF2 + lockout).
+    ``lockout_status_fn() -> (locked: bool, seconds: int)``.
+
+    Order matters and is the lockout guarantee: while locked out we
+    reply locked_out WITHOUT calling verify_fn at all — the attempt is
+    not counted and the timer is not extended. After a failed verify
+    we re-check the lockout (this attempt may just have triggered it)
+    so the reply is locked_out instead of a plain denied.
+    """
+    req = parse_pin_request(data)
+    if req is None:
+        return build_pin_reply("denied")
+    if req["action"] == "lockout_status":
+        try:
+            locked, seconds = lockout_status_fn()
+        except Exception:
+            locked, seconds = False, 0
+        return build_pin_reply("lockout_status", seconds, bool(locked))
+    # action == "verify"
+    try:
+        locked, seconds = lockout_status_fn()
+    except Exception:
+        locked, seconds = False, 0
+    if locked:
+        return build_pin_reply("locked_out", seconds, True)
+    try:
+        verified = bool(verify_fn(req["pin"]))
+    except Exception:
+        verified = False
+    if verified:
+        return build_pin_reply("granted")
+    try:
+        locked, seconds = lockout_status_fn()
+    except Exception:
+        locked, seconds = False, 0
+    return build_pin_reply(**decide_pin_reply(verified, locked, seconds))
+
+
+# ----------------------------------------------------------------------
+# Windows transport (ctypes only; safe no-ops off Windows)
+# ----------------------------------------------------------------------
+
+def _load_win32():
+    """Return (kernel32, advapi32) with explicit restype/argtypes, or
+    (None, None) off Windows. Without explicit signatures ctypes
+    truncates pointer-sized values on 64-bit Windows."""
+    import ctypes
+    from ctypes import wintypes
+
+    if not hasattr(ctypes, "windll"):
+        return None, None, None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+    except Exception:
+        return None, None, None
+
+    kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    kernel32.CreateNamedPipeW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    kernel32.ConnectNamedPipe.restype = wintypes.BOOL
+    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
+    kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel32.PeekNamedPipe.restype = wintypes.BOOL
+    kernel32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.GetLastError.restype = wintypes.DWORD
+    kernel32.GetLastError.argtypes = []
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        wintypes.BOOL)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.LocalFree.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [wintypes.HANDLE]
+    return kernel32, advapi32, wintypes
+
+
+class PinPipeServer:
+    """Named-pipe server owned by the SYSTEM service.
+
+    start(verify_fn, lockout_status_fn) -> bool (False off Windows or
+    on failure — the caller logs a warning; the Win+L lock still
+    stands without the pipe). stop() is idempotent. The accept loop
+    runs on a daemon thread; each connection is handled on a worker
+    thread with a 10 s abort so a silent client cannot hold the pipe.
+    """
+
+    def __init__(self, pipe_name: str = PIPE_NAME):
+        self.pipe_name = pipe_name
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._verify_fn = None
+        self._lockout_status_fn = None
+
+    def start(self, verify_fn, lockout_status_fn) -> bool:
+        import os
+        if os.name != "nt":
+            return False
+        self._verify_fn = verify_fn
+        self._lockout_status_fn = lockout_status_fn
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, daemon=True,
+                                        name="pin-pipe-server")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        # Unblock a pending ConnectNamedPipe by connecting once ourselves.
+        try:
+            _pipe_roundtrip(build_lockout_request(), self.pipe_name, 1.0)
+        except Exception:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _make_security_attributes(self, kernel32, advapi32, wintypes):
+        """SECURITY_ATTRIBUTES with the BU/SY/BA DACL, or None if the
+        SDDL conversion fails (pipe is then created with the default
+        descriptor — SYSTEM-only — and the overlay cannot connect;
+        the caller logs this, the lock still stands)."""
+        import ctypes
+        try:
+            sd = ctypes.c_void_p()
+            sd_size = wintypes.DWORD()
+            if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PIPE_SDDL, 1, ctypes.byref(sd), ctypes.byref(sd_size)):
+                return None, None
+
+            class SECURITY_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [("nLength", wintypes.DWORD),
+                            ("lpSecurityDescriptor", wintypes.LPVOID),
+                            ("bInheritHandle", wintypes.BOOL)]
+
+            sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES),
+                                     sd.value, False)
+            return sa, sd
+        except Exception:
+            return None, None
+
+    def _serve(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        loaded = _load_win32()
+        kernel32, advapi32, _ = loaded
+        if kernel32 is None:
+            return
+        PIPE_ACCESS_DUPLEX = 0x00000003
+        PIPE_TYPE_MESSAGE = 0x00000004
+        PIPE_READMODE_MESSAGE = 0x00000002
+        PIPE_WAIT = 0x00000000
+        ERROR_PIPE_CONNECTED = 535
+        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+        while not self._stop.is_set():
+            sa, sd = self._make_security_attributes(kernel32, advapi32,
+                                                    wintypes)
+            sa_ptr = ctypes.byref(sa) if sa is not None else None
+            try:
+                handle = kernel32.CreateNamedPipeW(
+                    self.pipe_name, PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    1, 4096, 4096, 0, sa_ptr)
+            except Exception:
+                time.sleep(0.5)
+                continue
+            if sd is not None:
+                try:
+                    kernel32.LocalFree(sd)
+                except Exception:
+                    pass
+            if handle == INVALID_HANDLE_VALUE or not handle:
+                time.sleep(0.5)
+                continue
+            try:
+                connected = kernel32.ConnectNamedPipe(handle, None)
+                if not connected:
+                    if kernel32.GetLastError() != ERROR_PIPE_CONNECTED:
+                        continue
+                self._handle_connection(kernel32, handle)
+            except Exception:
+                pass
+            finally:
+                try:
+                    kernel32.DisconnectNamedPipe(handle)
+                except Exception:
+                    pass
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+
+    def _handle_connection(self, kernel32, handle) -> None:
+        """Read one request, reply once, with a 10 s abort bound."""
+        import ctypes
+        from ctypes import wintypes
+        result: dict = {}
+
+        def _work() -> None:
+            try:
+                buf = ctypes.create_string_buffer(MAX_REQUEST_BYTES)
+                read = wintypes.DWORD(0)
+                ok = kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
+                                       ctypes.byref(read), None)
+                if not ok or read.value == 0:
+                    result["reply"] = None
+                    return
+                raw = buf.raw[:read.value]
+                # Read until newline in case the request arrived split.
+                while not raw.endswith(b"\n") and len(raw) < MAX_REQUEST_BYTES:
+                    ok = kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
+                                           ctypes.byref(read), None)
+                    if not ok or read.value == 0:
+                        break
+                    raw += buf.raw[:read.value]
+                result["reply"] = handle_pin_request(
+                    raw, self._verify_fn, self._lockout_status_fn)
+            except Exception:
+                result["reply"] = None
+
+        worker = threading.Thread(target=_work, daemon=True)
+        worker.start()
+        worker.join(timeout=CONNECTION_TIMEOUT_S)
+        reply = result.get("reply")
+        if reply is None:
+            return  # silent / timed-out client: connection is dropped
+        try:
+            written = wintypes.DWORD(0)
+            kernel32.WriteFile(handle, reply, len(reply),
+                               ctypes.byref(written), None)
+        except Exception:
+            pass
+
+
+def _pipe_roundtrip(request: bytes, pipe_name: str,
+                    timeout_s: float) -> bytes | None:
+    """Send one request, read one reply. None on any failure (pipe
+    missing, connect timeout, write/read failure, empty reply).
+    Windows only; returns None immediately off Windows."""
+    import os
+    if os.name != "nt":
+        return None
+    loaded = _load_win32()
+    kernel32, _, wintypes = loaded
+    if kernel32 is None:
+        return None
+    import ctypes
+    GENERIC_READ_WRITE = 0xC0000000
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    deadline = time.monotonic() + max(0.5, timeout_s)
+    handle = INVALID_HANDLE_VALUE
+    while time.monotonic() < deadline:
+        handle = kernel32.CreateFileW(
+            pipe_name, GENERIC_READ_WRITE, 0, None, OPEN_EXISTING, 0, None)
+        if handle != INVALID_HANDLE_VALUE and handle:
+            break
+        handle = INVALID_HANDLE_VALUE
+        if not kernel32.WaitNamedPipeW(pipe_name, 200):
+            time.sleep(0.1)
+    if handle == INVALID_HANDLE_VALUE or not handle:
+        return None
+    try:
+        written = wintypes.DWORD(0)
+        if not kernel32.WriteFile(handle, request, len(request),
+                                  ctypes.byref(written), None):
+            return None
+        # Poll for the reply (PeekNamedPipe) so a dead server cannot
+        # block the overlay UI thread forever.
+        buf = ctypes.create_string_buffer(MAX_REQUEST_BYTES)
+        while time.monotonic() < deadline:
+            avail = wintypes.DWORD(0)
+            if kernel32.PeekNamedPipe(handle, None, 0, None,
+                                      ctypes.byref(avail), None):
+                if avail.value > 0:
+                    read = wintypes.DWORD(0)
+                    if kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
+                                         ctypes.byref(read), None) and read.value:
+                        return buf.raw[:read.value]
+                    return None
+            time.sleep(0.05)
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def verify_pin_via_pipe(pin: str, pipe_name: str = PIPE_NAME,
+                        timeout_s: float = 5.0) -> dict | None:
+    """Ask the service to verify a PIN. Returns the parsed reply dict
+    (granted / denied / locked_out), or None if the pipe is unavailable.
+    A malformed PIN is rejected locally as denied (no round trip, no
+    attempt counted). Never raises."""
+    try:
+        request = build_pin_request(pin)
+    except ValueError:
+        return {"result": "denied", "lockout_seconds": 0, "locked": False}
+    try:
+        raw = _pipe_roundtrip(request, pipe_name, timeout_s)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    return parse_pin_reply(raw)
+
+
+def query_lockout_status_via_pipe(pipe_name: str = PIPE_NAME,
+                                  timeout_s: float = 2.0) -> tuple[bool, int] | None:
+    """Ask the service for the current PIN lockout state. Returns
+    (locked, seconds_remaining), or None if the pipe is unavailable."""
+    try:
+        raw = _pipe_roundtrip(build_lockout_request(), pipe_name, timeout_s)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    reply = parse_pin_reply(raw)
+    if reply is None or reply["result"] != "lockout_status":
+        return None
+    return reply["locked"], reply["lockout_seconds"]

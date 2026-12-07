@@ -35,6 +35,10 @@ a banner is shown, and it auto-ends on lock / switch-user / 2-3 min idle,
 after which Charlie is re-locked if his balance is still 0.
 The cleanest parent use is Switch User to the parent's own account —
 that session is never metered at all.
+Pause (parent panel, POST /parent/pause): metering stops but the computer
+stays usable — this is NOT a lock. Per-day only: a new pool day always
+starts unpaused. The agent adopts the flag on its next heartbeat (~60 s);
+offline it keeps the last-known flag from state.bin.
 
 Security notes:
 - Charlie must be a STANDARD user. If he is an administrator he can stop
@@ -43,6 +47,44 @@ Security notes:
 - The parent PIN is stored only as salt + PBKDF2 hash. The PIN itself is
   entered at install time via a secure prompt and never written to disk.
 - No wall-clock billing anywhere: metering uses tick counts + monotonic_ms.
+- Day rollover NEVER trusts the wall clock (2026-12-06 fix for the offline
+  date-change bypass): the pool day is anchored to (server NY date, server
+  unix time, monotonic ms) from the last heartbeat. The day advances only
+  when monotonic elapsed time carries the anchor past NY midnight, or when
+  a heartbeat returns a newer server date. Changing the system date offline
+  gives no extra time; the disagreement is logged as a tamper warning and
+  the wall clock is ignored. Changing the system time still needs admin
+  (UAC) as a separate layer, but it is no longer load-bearing: even an
+  admin who moves the clock gets nothing offline. A reboot resets the
+  monotonic clock, so after a reboot the anchor date is held (never rolled
+  forward on unknown time) until the next heartbeat re-anchors from the
+  server — fail closed, never a free day.
+- Display state (2026-12-06 fix): the service polls
+  %ProgramData%\\AttentionTimeOS\\display_state.json, written by the
+  user-session overlay on every GUID_CONSOLE_DISPLAY_STATE change (see
+  display_state.py / overlay.DisplayPowerWatcher). Stale/missing/corrupt
+  reports count as display ON. The old in-memory flag (never updated by
+  anything) is gone as a signal.
+- Safe Mode (2026-12-06): the installer registers the service under the
+  SafeBoot Minimal + Network keys, so it also starts in Safe Mode. The
+  agent detects Safe Mode (GetSystemMetrics SM_CLEANBOOT) and removes the
+  first-heartbeat lease grace there — in Safe Mode there is no free
+  grace period; with no lease credit the machine locks. Safe Mode itself
+  is NOT disabled (recovery still works).
+- Parent PIN brute-force lockout (2026-12-06): 5 failed attempts lock PIN
+  entry for 5 min, doubling per block (5/10/20/30 min cap), persisted in
+  state.bin. A correct PIN resets it. The panel PIN-change path is
+  unaffected (different auth).
+- Version (2026-12-06): APP_VERSION in version.py is the single source of
+  truth (this build: 0.2.1). The agent sends it on every heartbeat; the
+  Worker stores it per device and the panel shows it.
+- Service status + lock IPC (2026-12-06, v0.2.1): the service writes
+  %ProgramData%\\AttentionTimeOS\\status.json every tick (remaining,
+  paused, locked, date, agent_version — no sensitive data) for the
+  production countdown, and lock.json as the lock signal; the overlay
+  polls both. PIN unlock in production goes over the named pipe
+  \\\\.\\pipe\\AttentionTimeOS to the service's try_parent_pin
+  (see pin_pipe.py) — the overlay never sees the PIN hash.
 """
 from __future__ import annotations
 
@@ -58,10 +100,21 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import (DayState, PARENT_MODE_IDLE_TIMEOUT_SECONDS,
-                  RELOCK_POLL_SECONDS, base_limit_seconds, normalize_username,
-                  parse_pin_mapping, parse_username_mapping, should_count,
+                  RELOCK_POLL_SECONDS, base_limit_seconds,
+                  base_limit_seconds_for_date, date_noon_unix_ny,
+                  estimated_date_ny, normalize_username, parse_day_anchor,
+                  parse_paused, parse_pin_mapping, parse_username_mapping,
+                  pin_lockout_remaining, record_pin_failure,
+                  reset_pin_lockout, should_count,
                   should_lock, today_ny, verify_pin, warnings_to_fire)
+from display_state import default_display_state_path
+from pin_pipe import PinPipeServer
+from service_status import (default_lock_path, default_lock_ui_path,
+                            default_status_path, load_lock_ui_heartbeat,
+                            lock_ui_is_fresh, write_lock_marker,
+                            write_service_status)
 from state import StateStore
+from version import APP_VERSION
 from winapi import WinApi
 
 def _base_dir() -> str:
@@ -115,12 +168,15 @@ class SyncClient:
         return self._post("/heartbeat", {
             "device_id": self.device_id, "used_seconds": used_seconds,
             "display_on": display_on, "monotonic_ms": monotonic_ms,
-            "lease_id": lease_id})
+            "lease_id": lease_id, "agent_version": APP_VERSION})
 
 
 class Agent:
     def __init__(self, config: dict, api: WinApi, client: SyncClient,
-                 store: StateStore, config_path: str = CONFIG_PATH):
+                 store: StateStore, config_path: str = CONFIG_PATH,
+                 status_path: str | None = None,
+                 lock_path: str | None = None,
+                 lock_ui_path: str | None = None):
         self.cfg = config
         # Path of config.json (injectable for tests). Written IN PLACE on
         # PIN change so the file's NTFS ACLs (SYSTEM + Administrators
@@ -151,18 +207,130 @@ class Agent:
         self._last_sync = time.monotonic()
         self._stop = threading.Event()
         self.overlay = None  # set by the UI thread on Windows
+        # Production IPC paths (injectable for tests). status.json is the
+        # countdown source for the user-session overlay (state.bin is
+        # DPAPI/SYSTEM and the overlay cannot read it); lock.json is the
+        # lock signal. Both live in %ProgramData%\AttentionTimeOS.
+        self.status_path = status_path or default_status_path()
+        self.lock_path = lock_path or default_lock_path()
+        self.lock_ui_path = lock_ui_path or default_lock_ui_path()
+        # Named-pipe PIN server (production LockScreen -> try_parent_pin).
+        # Started in run(); a start failure only disables pipe unlock —
+        # Win+L + re-lock still enforce the lock.
+        self._pin_pipe = PinPipeServer()
+        # Safe Mode detection (GetSystemMetrics SM_CLEANBOOT), read once at
+        # startup. In Safe Mode the first-heartbeat lease grace is removed
+        # (see tick): with no lease credit the machine locks instead of
+        # getting a free window. Normal boot is unaffected.
+        self._safe_mode = False
+        try:
+            self._safe_mode = bool(self.api.is_safe_mode())
+        except Exception:
+            self._safe_mode = False
+        if self._safe_mode:
+            print("warning: running in Safe Mode; lease grace disabled, "
+                  "service started via SafeBoot keys", file=sys.stderr)
+        # Last (wall date, estimated date) pair already warned about, so a
+        # tamper disagreement is logged once, not every second.
+        self._last_tamper_warning: tuple[str, str] | None = None
 
-    def _load_or_new_day(self) -> DayState:
-        today = today_ny()
-        saved = self.store.load()
-        if saved and saved.date == today:
-            return saved
-        # New day: pool resets, but the username mapping carries over —
-        # a name change must never reset (or lose) the mapping.
-        return DayState(date=today, base_seconds=base_limit_seconds(),
-                        lease_remaining_seconds=0,
+    def _new_day(self, date: str) -> DayState:
+        """Fresh DayState for a new pool day, carrying the anchor + mapping.
+
+        A new day ALWAYS starts unpaused: a pause is per-day by design
+        and must never leak into tomorrow and silently eat a day. The
+        next heartbeat adopts the new day's server pause flag (default
+        unpaused) if the parent paused it again. The PIN lockout DOES
+        carry over (a lockout is not a per-day allowance — it is a
+        security state; midnight must not clear it).
+        """
+        return DayState(date=date, base_seconds=base_limit_seconds_for_date(date),
+                        anchor_date=self.state.anchor_date,
+                        anchor_server_unix=self.state.anchor_server_unix,
+                        anchor_monotonic_ms=self.state.anchor_monotonic_ms,
+                        paused=False,
+                        pin_failed_attempts=self.state.pin_failed_attempts,
+                        pin_lockout_until_mono_ms=self.state.pin_lockout_until_mono_ms,
+                        pin_lockout_level=self.state.pin_lockout_level,
                         charlie_username=self.charlie,
                         parent_usernames=self.parent_usernames)
+
+    def _estimated_date(self) -> str | None:
+        """Pool day implied by the anchor + monotonic elapsed time.
+
+        Returns None if there is no usable anchor (only possible before
+        __init__ finishes seeding one); callers then keep the current day.
+        The wall clock is never consulted here.
+        """
+        s = self.state
+        if s.anchor_server_unix <= 0 or not s.anchor_date:
+            return None
+        return estimated_date_ny(s.anchor_date, s.anchor_server_unix,
+                                 s.anchor_monotonic_ms,
+                                 self.api.monotonic_ms())
+
+    def _seed_anchor(self, date: str, server_unix: int) -> None:
+        """Pin a day anchor to the current monotonic reading and persist it.
+
+        ``server_unix`` is the unix time that corresponds to ``date``:
+        the real wall-clock time at first-run seeding, or noon on ``date``
+        when seeding a legacy state whose day is only known as a date.
+        """
+        self.state.anchor_date = date
+        self.state.anchor_server_unix = server_unix
+        self.state.anchor_monotonic_ms = self.api.monotonic_ms()
+        self.store.save(self.state)
+
+    def _load_or_new_day(self) -> DayState:
+        """Load yesterday's state or start a new pool day — anchored, never
+        on the wall clock's say-so.
+
+        - Saved state with a valid anchor: the day is the monotonic
+          estimate. Forward => new day. Same => resume. Backward (only
+          possible after a monotonic reset / reboot) => keep the saved day
+          and wait for the next heartbeat to re-anchor; never roll back,
+          because rolling back would re-grant a spent day.
+        - Saved state with NO anchor (state.bin written by the pre-anchor
+          build): seed once and persist. If the saved date matches the wall
+          date, seed with the real wall time (exact). Otherwise seed
+          self-consistently at noon on the saved date — the next midnight
+          then arrives ~12 h of monotonic time later, and the next online
+          heartbeat corrects the anchor within 60 s. Either way the seed
+          is written once; a later wall-clock jump is measured against the
+          seed's monotonic reading, never against the wall clock again.
+        - No saved state: start today (wall clock, trusted once at install
+          time) with an exact wall-time seed; run() syncs immediately and
+          replaces it with the server anchor when online.
+        """
+        saved = self.store.load()
+        if saved is not None:
+            if saved.anchor_server_unix > 0 and saved.anchor_date:
+                est = estimated_date_ny(saved.anchor_date,
+                                        saved.anchor_server_unix,
+                                        saved.anchor_monotonic_ms,
+                                        self.api.monotonic_ms())
+                if est is not None:
+                    if est == saved.date:
+                        return saved
+                    if est > saved.date:
+                        self.state = saved  # _new_day reads the anchor off it
+                        return self._new_day(est)
+                    return saved  # est < date: reboot/monotonic reset; hold
+            # No usable anchor: seed once (see docstring above).
+            self.state = saved
+            if saved.date == today_ny():
+                self._seed_anchor(saved.date, int(time.time()))
+            else:
+                self._seed_anchor(saved.date,
+                                  date_noon_unix_ny(saved.date))
+            return self.state
+        # Fresh start.
+        self.state = DayState(date=today_ny(),
+                              base_seconds=base_limit_seconds(),
+                              charlie_username=self.charlie,
+                              parent_usernames=self.parent_usernames)
+        self._seed_anchor(self.state.date, int(time.time()))
+        return self.state
 
     def apply_settings(self, payload: object) -> bool:
         """Apply the server username mapping. Returns True if it changed.
@@ -218,6 +386,32 @@ class Agent:
             return False
         return True
 
+    def _write_status(self) -> None:
+        """Publish one status snapshot for the production overlay.
+
+        Best effort and never fatal: a write failure must not break
+        metering. The snapshot contains ONLY non-sensitive display
+        data (see service_status.py) — no tokens, no PIN material,
+        no usernames.
+        """
+        try:
+            write_service_status(
+                self.status_path, remaining_seconds=self.state.remaining,
+                paused=self.state.paused, locked=self.locked,
+                date=self.state.date, agent_version=APP_VERSION,
+                now_mono_ms=self.api.monotonic_ms())
+        except Exception:
+            pass
+
+    def _write_lock_marker(self) -> None:
+        """Publish the lock signal for the production overlay. Same
+        best-effort rule as _write_status."""
+        try:
+            write_lock_marker(self.lock_path, locked=self.locked,
+                              now_mono_ms=self.api.monotonic_ms())
+        except Exception:
+            pass
+
     def is_parent(self) -> bool:
         return self.api.active_username().lower() in self.parent_usernames
 
@@ -226,14 +420,26 @@ class Agent:
 
     def tick(self) -> None:
         """One 1-second metering tick. Pure logic except for winapi reads."""
-        # Day rollover at midnight NY time. Pool resets; mapping carries over.
-        today = today_ny()
-        if today != self.state.date:
-            self.state = DayState(date=today, base_seconds=base_limit_seconds(),
-                                  charlie_username=self.charlie,
-                                  parent_usernames=self.parent_usernames)
-            self._used_since_sync = 0
-            self.locked = False
+        # Day rollover at NY midnight — by MONOTONIC estimate only.
+        # The wall clock is never allowed to grant a day: if it disagrees
+        # with the estimate (system date moved), log it once and ignore it.
+        est = self._estimated_date()
+        wall = today_ny()
+        if est is not None and wall != est:
+            pair = (wall, est)
+            if pair != self._last_tamper_warning:
+                self._last_tamper_warning = pair
+                print(f"warning: system date {wall} disagrees with "
+                      f"monotonic estimate {est}; ignoring wall clock for "
+                      f"day rollover", file=sys.stderr)
+        if est is not None and est != self.state.date:
+            if est > self.state.date:
+                self.state = self._new_day(est)
+                self._used_since_sync = 0
+                self.locked = False
+            # est < state.date (monotonic reset after reboot): never roll
+            # backward — that would re-grant a spent day. Hold the current
+            # day until the next heartbeat re-anchors from the server.
         # Parent mode expiry: lock / switch / idle.
         if self.parent_mode:
             idle = self.api.last_input_idle_ms() / 1000.0
@@ -242,51 +448,138 @@ class Agent:
         display_on = self.api.display_on()
         charlie = self.is_charlie()
         prev_remaining = self.state.remaining  # before this tick's spend
-        if should_count(display_on, charlie, self.parent_mode, self.locked):
+        # Paused (parent pressed Pause in the panel): metering stops, the
+        # computer stays usable, no warnings fire, and no time-expiry lock
+        # fires. A parent forced lock (parent_locked) still locks — pause
+        # is not an unlock, and a machine already locked stays locked.
+        paused = self.state.paused
+        if should_count(display_on, charlie, self.parent_mode, self.locked,
+                        paused=paused):
             self.state.consumed_seconds += 1
             self.state.lease_remaining_seconds = max(0, self.state.lease_remaining_seconds - 1)
             self._used_since_sync += 1
-        for t in warnings_to_fire(prev_remaining, self.state.remaining):
-            self._warn(t)
+        if not paused:
+            for t in warnings_to_fire(prev_remaining, self.state.remaining):
+                self._warn(t)
+        # In Safe Mode the first-heartbeat lease grace is removed: pass
+        # lease_issued=True so a missing lease counts as exhausted. A
+        # Safe Mode boot with no lease credit locks instead of getting a
+        # free window; a lease with remaining credit still spends normally.
+        # On a normal boot lease_issued is False until the first heartbeat
+        # issues a lease (run() syncs immediately, so this grace is ~0 s).
         if should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        self.state.parent_locked, charlie, display_on,
-                       lease_issued=self.state.lease_id is not None):
+                       lease_issued=self.state.lease_id is not None or self._safe_mode,
+                       paused=paused):
             self.do_lock()
         elif self.locked and self.state.remaining > 0 and not self.state.parent_locked:
             # Remote add-time cleared the lock: the overlay is dismissed by
             # the UI thread when it next polls; here we just clear the flag.
             self.locked = False
+        # Publish status + lock signal for the production overlay every
+        # tick (1 s): the overlay polls status.json for the countdown
+        # and lock.json for the lock screen. The in-process overlay
+        # (interactive run) is updated directly below.
+        self._write_status()
+        self._write_lock_marker()
+        # Keep the in-process overlay (interactive run) showing the pause.
+        if self.overlay is not None:
+            try:
+                self.overlay.set_remaining(self.state.remaining, self.state.paused)
+            except Exception:
+                pass
 
     def do_lock(self) -> None:
         if self.locked:
             return
         self.locked = True
         self.api.lock_workstation()
+        # Publish the lock signal immediately (the next tick rewrites it
+        # anyway): the production overlay shows the LockScreen within ~1 s.
+        self._write_status()
+        self._write_lock_marker()
         # The full-screen LockScreen runs in the user session (overlay.py);
         # if it is somehow dismissed, the re-lock loop below re-locks.
         if self.overlay is not None:
-            self.overlay.show_lock(self.try_parent_pin)
+            self.overlay.show_lock(self.try_parent_pin,
+                                   lockout_status=self.pin_lockout_status)
 
     def relock_loop(self) -> None:
         """If Charlie unlocks with his own PIN while balance is 0, re-lock
-        within ~1-2 s. Runs as a background thread."""
+        within ~1-2 s. Runs as a background thread. Paused while the
+        LockScreen is up (fresh lock-UI heartbeat, see _should_relock):
+        the parent needs time to type the PIN after the workstation
+        unlocks, and the fullscreen lock screen covers the desktop in
+        the meantime — pausing the re-lock does not make the machine
+        usable."""
         while not self._stop.is_set():
             time.sleep(RELOCK_POLL_SECONDS)
-            if (self.locked and self.is_charlie()
-                    and not self.api.is_workstation_locked()
-                    and not self.parent_mode):
+            if self._should_relock():
                 self.api.lock_workstation()
 
+    def _should_relock(self) -> bool:
+        """One re-lock decision (extracted for testing). True only when
+        the machine is locked, Charlie is the active user, the
+        workstation is unlocked, parent mode is not on, AND the
+        LockScreen is not currently up (no fresh lock-UI heartbeat).
+        """
+        if not self.locked or not self.is_charlie():
+            return False
+        if self.api.is_workstation_locked() or self.parent_mode:
+            return False
+        return not self._lock_ui_fresh()
+
+    def _lock_ui_fresh(self) -> bool:
+        """True while the overlay reports the LockScreen is up (fresh
+        heartbeat, <=3 s old). Any read failure counts as not fresh:
+        a dead overlay must not pause the re-lock."""
+        try:
+            return lock_ui_is_fresh(
+                load_lock_ui_heartbeat(self.lock_ui_path),
+                self.api.monotonic_ms())
+        except Exception:
+            return False
+
+    def pin_lockout_status(self) -> tuple[bool, int]:
+        """(is_locked_out, seconds_remaining) for the overlay LockScreen.
+
+        The overlay polls this to show the lockout countdown and disable
+        the submit button. Never raises (a broken clock must not break
+        the lock screen); on any error report "not locked out" and let
+        try_parent_pin decide — it re-checks the same state.
+        """
+        try:
+            return pin_lockout_remaining(self.state, self.api.monotonic_ms())
+        except Exception:
+            return False, 0
+
     def try_parent_pin(self, pin: str) -> bool:
+        """Check the parent PIN. Enforces the brute-force lockout first:
+        while locked out even the correct PIN is rejected. A correct PIN
+        resets the lockout immediately; a wrong PIN counts toward the
+        next lockout. The PIN value is never logged. Returns True only
+        when parent mode actually started."""
+        now = self.api.monotonic_ms()
+        locked, _ = pin_lockout_remaining(self.state, now)
+        if locked:
+            return False
         if verify_pin(pin, self.cfg["pin_salt_hex"], self.cfg["pin_hash_hex"]):
+            reset_pin_lockout(self.state)
+            self.store.save(self.state)
             self.start_parent_mode()
             return True
+        record_pin_failure(self.state, now)
+        self.store.save(self.state)
         return False
 
     def start_parent_mode(self) -> None:
         self.parent_mode = True
         self.parent_mode_since = time.monotonic()
         self.locked = False
+        # The lock just cleared: publish it now so the production
+        # overlay dismisses the LockScreen within ~1 s (next tick too).
+        self._write_status()
+        self._write_lock_marker()
 
     def end_parent_mode(self) -> None:
         self.parent_mode = False
@@ -307,6 +600,43 @@ class Agent:
         self._used_since_sync = 0
         self._last_sync = time.monotonic()
         if resp.get("ok"):
+            # Day anchor: the server is authoritative. Adopt its date +
+            # unix time, pinned to the current monotonic reading. If the
+            # server date differs from the local day (midnight crossed
+            # while online, or a legacy/wrong seed), move to the server
+            # day — the server's consumed_seconds below then governs the
+            # balance, so a wrong local estimate can neither grant nor
+            # lose time. No date/server_time_unix (old Worker) => keep
+            # the old anchor; the monotonic estimate keeps running.
+            anchor = parse_day_anchor(resp)
+            if anchor is not None:
+                srv_date, srv_unix = anchor
+                now_mono = self.api.monotonic_ms()
+                if srv_date != self.state.date:
+                    self.state = DayState(
+                        date=srv_date,
+                        base_seconds=base_limit_seconds_for_date(srv_date),
+                        anchor_date=srv_date, anchor_server_unix=srv_unix,
+                        anchor_monotonic_ms=now_mono,
+                        pin_failed_attempts=self.state.pin_failed_attempts,
+                        pin_lockout_until_mono_ms=self.state.pin_lockout_until_mono_ms,
+                        pin_lockout_level=self.state.pin_lockout_level,
+                        charlie_username=self.charlie,
+                        parent_usernames=self.parent_usernames)
+                    self._used_since_sync = 0
+                    self.locked = False
+                else:
+                    self.state.anchor_date = srv_date
+                    self.state.anchor_server_unix = srv_unix
+                    self.state.anchor_monotonic_ms = now_mono
+            # Pause flag: the server is authoritative for the current day.
+            # Adopt it on every heartbeat (~60 s after the panel toggle).
+            # No "paused" field (old Worker) or a non-boolean value keeps
+            # the last-known state — offline, the agent keeps whatever the
+            # panel last set, persisted in state.bin.
+            paused = parse_paused(resp)
+            if paused is not None:
+                self.state.paused = paused
             # Server username mapping wins; takes effect from the next
             # tick (~60 s after the panel save, no restart/reinstall).
             # If the server sent no settings (old Worker), keep last-known.
@@ -338,6 +668,21 @@ class Agent:
         # Get a lease before metering anything: otherwise a fresh start
         # with lease_remaining == 0 would lock immediately (see core).
         self.sync()
+        # Named-pipe PIN server for the production LockScreen. A start
+        # failure only disables pipe unlock (the overlay then shows
+        # "服务未响应"); Win+L + re-lock still enforce the lock.
+        try:
+            pipe_ok = self._pin_pipe.start(self.try_parent_pin,
+                                           self.pin_lockout_status)
+        except Exception as exc:
+            pipe_ok = False
+            print(f"warning: PIN pipe server raised ({exc}); "
+                  "production LockScreen PIN unlock unavailable",
+                  file=sys.stderr)
+        if not pipe_ok:
+            print("warning: PIN named-pipe server did not start; "
+                  "production LockScreen PIN unlock unavailable",
+                  file=sys.stderr)
         threading.Thread(target=self.relock_loop, daemon=True).start()
         while not self._stop.is_set():
             self.tick()
@@ -348,12 +693,16 @@ class Agent:
 
     def stop(self) -> None:
         self._stop.set()
+        try:
+            self._pin_pipe.stop()
+        except Exception:
+            pass
         self.store.save(self.state)
 
 
 def main() -> int:
     config = load_config()
-    api = WinApi()
+    api = WinApi(display_state_path=default_display_state_path())
     client = SyncClient(config["worker_url"], config["device_id"], config["device_token"])
     agent = Agent(config, api, client, StateStore(STATE_PATH))
     # Overlay runs in the user session; the SYSTEM service starts it via a
@@ -361,7 +710,7 @@ def main() -> int:
     # When run interactively (testing), start it inline if Tkinter is present.
     if os.name == "nt" and "--no-ui" not in sys.argv:
         try:
-            from overlay import CountdownOverlay
+            from overlay import CountdownOverlay, start_display_power_watcher
             import threading as _t
 
             def _on_screen_off():
@@ -370,6 +719,11 @@ def main() -> int:
             def _on_parent():
                 pass  # PIN entry lives on the LockScreen, not the countdown.
 
+            # The display-power watcher reports GUID_CONSOLE_DISPLAY_STATE
+            # changes to the shared file the service polls (see
+            # display_state.py). Without it, display_on() falls back to
+            # "on" (fail closed) and 熄屏听 would not pause metering.
+            start_display_power_watcher(default_display_state_path())
             overlay = CountdownOverlay(_on_screen_off, _on_parent)
             agent.overlay = overlay  # type: ignore[attr-defined]
             _t.Thread(target=overlay.run, daemon=True).start()

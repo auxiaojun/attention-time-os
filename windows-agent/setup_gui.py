@@ -24,11 +24,18 @@ What install does:
   4. Writes config.json, ACL'd to SYSTEM + Administrators only.
   5. Installs service 'AttentionTimeOS' via bundled NSSM (SYSTEM), or —
      if NSSM is unavailable — a Scheduled Task as SYSTEM (fallback).
+     Registers the service for Safe Mode startup (SafeBoot Minimal +
+     Network keys) so booting into Safe Mode does not run unmetered.
   6. Creates logon task 'AttentionTimeOS-Overlay' (runs in each user session).
-  7. Starts the service and verifies it is RUNNING.
+  7. Creates %ProgramData%\\AttentionTimeOS (Users:Modify) for the
+     display-state file the overlay writes and the service polls.
+  8. Starts the service and verifies it is RUNNING.
 
-Uninstall: the same exe, Uninstall button (stops/removes service + tasks,
-optionally deletes config/state). No secrets are ever written to the log.
+Version: APP_VERSION in version.py is the single source of truth
+(this build: 0.2.0). The installer window title shows it, and the
+same version is shown on the laptop overlay / lock screen and in the
+parent panel (from the heartbeat). Whoever changes code bumps
+version.py in the SAME batch.
 """
 from __future__ import annotations
 
@@ -47,8 +54,11 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import hash_pin  # noqa: E402  (bundled by PyInstaller)
+from display_state import display_state_dir  # noqa: E402
+from version import APP_VERSION  # noqa: E402  (single source of truth)
+from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-VERSION = "0.1-windows"
+VERSION = APP_VERSION
 DEFAULT_INSTALL_DIR = r"C:\Program Files\AttentionTimeOS"
 SERVICE_NAME = "AttentionTimeOS"
 OVERLAY_TASK = "AttentionTimeOS-Overlay"
@@ -200,6 +210,16 @@ class Installer:
         for spec in ("SYSTEM:(F)", "Administrators:(F)", "Users:(RX)"):
             self._icacls(self.dir, spec)
 
+        # Shared display-state dir: the user-session overlay must be able
+        # to WRITE display_state.json here (the service polls it — see
+        # display_state.py). Users:Modify on this dir only; the install
+        # dir above stays read-only for Users.
+        self.log("Creating shared display-state dir ...")
+        state_dir = display_state_dir()
+        os.makedirs(state_dir, exist_ok=True)
+        for spec in ("SYSTEM:(F)", "Administrators:(F)", "Users:(M)"):
+            self._icacls(state_dir, spec)
+
         self.log("Installing the service ...")
         installed_as_service = False
         if nssm_exe:
@@ -229,6 +249,26 @@ class Installer:
                 raise RuntimeError("could not install service or scheduled "
                                    f"task: {r.stderr.strip()}")
             self.log("OK: Scheduled Task 'AttentionTimeOS' created (SYSTEM, at startup).")
+
+        # Safe Mode: the service must also start in Safe Mode (SafeBoot
+        # Minimal + Network keys), or booting into Safe Mode would run
+        # unmetered. This only applies to the service path — a Scheduled
+        # Task does not run in Safe Mode, so warn loudly instead of
+        # pretending the machine is protected.
+        if installed_as_service:
+            self.log("Registering the service for Safe Mode startup ...")
+            if register_safe_boot(SERVICE_NAME):
+                self.log("OK: service will also start in Safe Mode (Minimal + Network).")
+            else:
+                raise RuntimeError(
+                    "Could not register the service for Safe Mode startup "
+                    "(SafeBoot registry keys). Safe Mode would run "
+                    "unmetered; check the registry permissions and reinstall.")
+        else:
+            self.log("WARNING: installed as a Scheduled Task, not a service — "
+                     "Safe Mode protection needs the service path. A task "
+                     "does not run in Safe Mode, so booting into Safe Mode "
+                     "would run unmetered. Reinstall with nssm.exe present.")
 
         self.log("Creating the overlay logon task ...")
         ps = (
@@ -272,6 +312,15 @@ class Installer:
         run(["schtasks", "/delete", "/tn", OVERLAY_TASK, "/f"])
         run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
         run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
+        # Remove the SafeBoot entries so an uninstalled service is not
+        # started in Safe Mode either. Best effort: never fail uninstall.
+        if unregister_safe_boot(SERVICE_NAME):
+            self.log("Removed Safe Mode startup entries.")
+        else:
+            self.log("Note: Safe Mode startup entries may still exist; "
+                     "remove HKLM\\SYSTEM\\CurrentControlSet\\Control\\"
+                     "SafeBoot\\Minimal\\AttentionTimeOS and \\Network\\"
+                     "AttentionTimeOS manually if so.")
         if delete_data:
             for name in ("config.json", "state.bin"):
                 p = os.path.join(self.dir, name)
@@ -285,7 +334,7 @@ class Installer:
 class SetupApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title(f"Attention Time OS — Windows installer ({VERSION})")
+        root.title(f"Attention Time OS v{VERSION} — Windows 安装程序")
         root.geometry("620x640")
         self.q: queue.Queue[str] = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -463,6 +512,8 @@ def self_test() -> int:
     """Headless smoke test used by the build workflow: no window is opened."""
     import secrets as _secrets
     from core import base_limit_seconds, hash_pin, verify_pin
+    from version import is_valid_version as _is_valid_version
+    assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
     assert base_limit_seconds() in (90 * 60, 180 * 60), "pool math broken"
     salt = _secrets.token_bytes(16)
     assert verify_pin("123456", salt.hex(), hash_pin("123456", salt))

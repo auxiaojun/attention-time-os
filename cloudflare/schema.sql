@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS devices (
   label         TEXT,
   device_token_hash TEXT NOT NULL,            -- sha256(device token)
   last_seen_at  INTEGER,
+  agent_version TEXT,                         -- e.g. '0.2.0', from the heartbeat (v0.2.0+); NULL = old exe, never reported
   created_at    INTEGER NOT NULL
 );
 
@@ -100,10 +101,23 @@ CREATE TABLE IF NOT EXISTS pin_settings (
   updated_at      INTEGER NOT NULL
 );
 
+-- Per-day pause flag (POST /parent/pause). Pause stops metering only —
+-- the computer stays usable, this is NOT a lock. One row per NY date;
+-- a date with no row is unpaused, so a new day always starts unpaused
+-- and a pause can never leak into tomorrow. The Worker also creates
+-- this table on first use (setPaused), so a live database created
+-- before Pause works without a manual migration — but running
+-- schema.sql once is still the supported migration path.
+CREATE TABLE IF NOT EXISTS pause_state (
+  date          TEXT PRIMARY KEY,              -- YYYY-MM-DD (America/New_York)
+  paused        INTEGER NOT NULL,              -- 1 = metering paused today
+  updated_at    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS parent_actions (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   date          TEXT NOT NULL,
-  action        TEXT NOT NULL,                 -- 'add_time' | 'subtract_time' | 'lock' | 'unlock' | 'set_limit' | 'set_whitelist' | 'set_usernames' | 'change_pin'
+  action        TEXT NOT NULL,                 -- 'add_time' | 'subtract_time' | 'lock' | 'unlock' | 'set_limit' | 'set_whitelist' | 'set_usernames' | 'change_pin' | 'pause' | 'resume'
   detail        TEXT,
   actor         TEXT NOT NULL DEFAULT 'parent',
   created_at    INTEGER NOT NULL

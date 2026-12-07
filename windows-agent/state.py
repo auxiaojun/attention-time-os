@@ -90,9 +90,22 @@ class StateStore:
             "consumed_seconds": state.consumed_seconds,
             "lease_remaining_seconds": state.lease_remaining_seconds,
             "lease_id": state.lease_id, "parent_locked": state.parent_locked,
+            "paused": state.paused,
             "warnings_fired": list(state.warnings_fired),
             "charlie_username": state.charlie_username,
             "parent_usernames": list(state.parent_usernames),
+            # Day anchor (monotonic + server date). See core.estimated_date_ny.
+            # A legacy state.bin predating these fields loads with anchor
+            # unset ("" / 0 / 0); agent.py seeds it once on load.
+            "anchor_date": state.anchor_date,
+            "anchor_server_unix": state.anchor_server_unix,
+            "anchor_monotonic_ms": state.anchor_monotonic_ms,
+            # Parent PIN brute-force lockout (core.record_pin_failure).
+            # Persisted so restarting the overlay/agent does NOT clear a
+            # lockout; legacy files load with all three at 0 (unlocked).
+            "pin_failed_attempts": state.pin_failed_attempts,
+            "pin_lockout_until_mono_ms": state.pin_lockout_until_mono_ms,
+            "pin_lockout_level": state.pin_lockout_level,
         }, sort_keys=True).encode()
         blob = _dpapi_protect(payload) if _dpapi_available() else _fallback_protect(payload)
         tmp = self.path + ".tmp"
@@ -112,6 +125,13 @@ class StateStore:
                         consumed_seconds=d.get("consumed_seconds", 0),
                         lease_remaining_seconds=d.get("lease_remaining_seconds", 0),
                         lease_id=d.get("lease_id"), parent_locked=d.get("parent_locked", False),
+                        paused=d.get("paused", False),
                         warnings_fired=tuple(d.get("warnings_fired", [])),
                         charlie_username=d.get("charlie_username", "charlie"),
-                        parent_usernames=tuple(d.get("parent_usernames", [])))
+                        parent_usernames=tuple(d.get("parent_usernames", [])),
+                        anchor_date=d.get("anchor_date", ""),
+                        anchor_server_unix=d.get("anchor_server_unix", 0),
+                        anchor_monotonic_ms=d.get("anchor_monotonic_ms", 0),
+                        pin_failed_attempts=d.get("pin_failed_attempts", 0),
+                        pin_lockout_until_mono_ms=d.get("pin_lockout_until_mono_ms", 0),
+                        pin_lockout_level=d.get("pin_lockout_level", 0))

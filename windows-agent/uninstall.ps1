@@ -11,6 +11,10 @@ $InstallDir = $PSScriptRoot
 if (Get-Command nssm -ErrorAction SilentlyContinue) {
     nssm stop AttentionTimeOS 2>$null; nssm remove AttentionTimeOS confirm 2>$null
 }
+# Remove the SafeBoot entries so an uninstalled service is not started
+# in Safe Mode either.
+Remove-Item "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\AttentionTimeOS" -Force -ErrorAction SilentlyContinue
+Remove-Item "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\AttentionTimeOS" -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "AttentionTimeOS" -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "AttentionTimeOS-Overlay" -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name python -ErrorAction SilentlyContinue |
