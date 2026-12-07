@@ -1,4 +1,4 @@
-# Attention Time OS — Windows Phase 1
+# Attention Time OS — Windows Phase 1 
 
 Parental attention-time control for Charlie (13). Windows laptop first;
 Xiaomi / iPad later. Free stack only: Cloudflare Workers + D1 + Pages.
