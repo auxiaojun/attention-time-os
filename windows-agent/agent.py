@@ -479,8 +479,10 @@ class Agent:
         # free window; a lease with remaining credit still spends normally.
         # On a normal boot lease_issued is False until the first heartbeat
         # issues a lease (run() syncs immediately, so this grace is ~0 s).
-        eff_parent_locked = (self.state.parent_locked
-                             and not self.state.parent_lock_suppressed)
+        eff_parent_locked = (self.state.parent_locked and not (
+            self.state.parent_lock_suppressed
+            and self.state.parent_locked_at
+            == self.state.suppressed_locked_at))
         if should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
@@ -596,6 +598,7 @@ class Agent:
         # cleared by the parent pressing 解除锁定, which re-arms it.
         if self.state.parent_locked:
             self.state.parent_lock_suppressed = True
+            self.state.suppressed_locked_at = self.state.parent_locked_at
             self.store.save(self.state)
         # The lock just cleared: publish it now so the production
         # overlay dismisses the LockScreen within ~1 s (next tick too).
@@ -702,7 +705,13 @@ class Agent:
                 )
             if "locked" in resp:
                 self.state.parent_locked = bool(resp["locked"])
+                if isinstance(resp.get("locked_at"), int):
+                    self.state.parent_locked_at = resp["locked_at"]
                 if not self.state.parent_locked:
+                    self.state.parent_lock_suppressed = False
+                elif (self.state.parent_locked_at
+                        != self.state.suppressed_locked_at):
+                    # A newer panel lock than the one PIN suppressed.
                     self.state.parent_lock_suppressed = False
             self.store.save(self.state)
 

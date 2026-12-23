@@ -420,6 +420,12 @@ class DayState:
     # this, PIN unlock -> Windows login -> tick re-locks instantly,
     # looping forever (found live 2026-12-23).
     parent_lock_suppressed: bool = False
+    # Server stamp (unix s) of the current panel forced lock, and of
+    # the one the PIN suppressed. A NEW panel lock has a newer stamp
+    # and must bite again — suppression is per-lock, not forever
+    # (live bug 2026-12-23: later panel locks did nothing).
+    parent_locked_at: int = 0
+    suppressed_locked_at: int = 0
     warnings_fired: tuple[int, ...] = ()
     # Paused by the parent in the panel (POST /parent/pause): metering
     # stops but the computer stays usable — this is NOT a lock. Per-day:

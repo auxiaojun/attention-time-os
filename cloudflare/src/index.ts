@@ -357,14 +357,31 @@ interface PoolState {
   consumed_seconds: number;
   remaining_seconds: number;
   locked: boolean;
+  // Unix seconds when the current forced lock was set (0 = none/legacy).
+  // Lets the agent tell "the lock the parent PIN-unlocked" apart from
+  // "a new lock pressed afterwards" (live bug 2026-12-23: PIN
+  // suppression swallowed every later panel lock).
+  locked_at: number;
   paused: boolean;  // parent paused metering today (computer stays usable)
 }
 
 async function poolState(env: Env, date: string): Promise<PoolState> {
   await ensurePoolRow(env, date);
-  const pool = await env.DB.prepare(
-    "SELECT base_minutes, locked FROM daily_pool WHERE date = ?",
-  ).bind(date).first<{ base_minutes: number; locked: number }>();
+  let pool: { base_minutes: number; locked: number; locked_at?: number } | null;
+  try {
+    pool = await env.DB.prepare(
+      "SELECT base_minutes, locked, locked_at FROM daily_pool WHERE date = ?",
+    ).bind(date).first<{ base_minutes: number; locked: number; locked_at: number }>();
+  } catch {
+    try {
+      await env.DB.prepare(
+        "ALTER TABLE daily_pool ADD COLUMN locked_at INTEGER DEFAULT 0",
+      ).run();
+    } catch { /* column may already exist */ }
+    pool = await env.DB.prepare(
+      "SELECT base_minutes, locked FROM daily_pool WHERE date = ?",
+    ).bind(date).first<{ base_minutes: number; locked: number }>();
+  }
   const adj = await env.DB.prepare(
     "SELECT COALESCE(SUM(delta_seconds), 0) AS s FROM pool_adjustments WHERE date = ?",
   ).bind(date).first<{ s: number }>();
@@ -379,6 +396,7 @@ async function poolState(env: Env, date: string): Promise<PoolState> {
     date, base_seconds: base, adjustments_seconds: adjustments,
     consumed_seconds: consumed, remaining_seconds: remaining,
     locked: (pool?.locked ?? 0) === 1,
+    locked_at: pool?.locked_at ?? 0,
     paused: await getPaused(env, date),
   };
 }
@@ -471,6 +489,7 @@ export default {
         return json({
           ok: true, date, remaining_seconds: fresh.remaining_seconds,
           consumed_seconds: fresh.consumed_seconds, locked: fresh.locked,
+          locked_at: fresh.locked_at,
           paused: fresh.paused,
           lease_id: leaseId, lease_remaining_seconds: leaseRemaining,
           lease_expires_at: leaseExpiresAt,
@@ -502,8 +521,10 @@ export default {
         const body = await req.json() as { date?: string; locked?: boolean };
         const d = body.date ?? todayNY(now);
         await ensurePoolRow(env, d);
-        await env.DB.prepare("UPDATE daily_pool SET locked = ? WHERE date = ?")
-          .bind(body.locked ? 1 : 0, d).run();
+        await poolState(env, d);  // self-heal locked_at column first
+        await env.DB.prepare(
+          "UPDATE daily_pool SET locked = ?, locked_at = ? WHERE date = ?")
+          .bind(body.locked ? 1 : 0, body.locked ? nowSec : 0, d).run();
         await env.DB.prepare(
           "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
         ).bind(d, body.locked ? "lock" : "unlock", "", nowSec).run();
