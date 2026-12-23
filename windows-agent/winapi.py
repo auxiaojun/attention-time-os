@@ -57,6 +57,45 @@ def safeboot_entries(service_name: str) -> list[tuple[str, str]]:
             (f"{base}\\Network\\{service_name}", "Service")]
 
 
+def list_monitor_rects() -> list[tuple[int, int, int, int]]:
+    """[(x, y, width, height)] for every attached monitor, in
+    virtual-screen coordinates. [] off Windows / on failure.
+
+    The overlay needs this because each Windows user has their own
+    display arrangement: on Charlie's laptop the Dell external
+    monitor is primary in the parent account but the (dark) laptop
+    panel is primary in Charlie's, so a countdown positioned from
+    winfo_screenwidth() landed on the black laptop screen after a
+    reboot (2026-12-23) while metering ran correctly. The overlay
+    therefore draws on EVERY monitor."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        rects: list[tuple[int, int, int, int]] = []
+        proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+            ctypes.POINTER(RECT), wintypes.LPARAM)
+
+        def _cb(_hmon, _hdc, lprc, _lparam):
+            r = lprc.contents
+            rects.append((int(r.left), int(r.top),
+                          int(r.right - r.left), int(r.bottom - r.top)))
+            return True
+
+        cb = proc_type(_cb)
+        ctypes.windll.user32.EnumDisplayMonitors(None, None, cb, 0)
+        return [r for r in rects if r[2] > 0 and r[3] > 0]
+    except Exception:
+        return []
+
+
 def register_safe_boot(service_name: str) -> bool:
     """Create the SafeBoot entries (Windows only, needs admin). True on
     success, False if anything failed (caller logs a warning). No-op

@@ -108,7 +108,10 @@ if ($Nssm) {
     $Action = New-ScheduledTaskAction -Execute $Python -Argument "`"$InstallDir\agent.py`" --no-ui"
     $Trigger = New-ScheduledTaskTrigger -AtStartup
     $Principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName "AttentionTimeOS" -Action $Action -Trigger $Trigger -Principal $Principal -Force | Out-Null
+    # Override task defaults that silently unmeter: no start on
+    # battery, stop on battery, 72-hour execution limit (2026-12-23).
+    $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    Register-ScheduledTask -TaskName "AttentionTimeOS" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
     Start-ScheduledTask -TaskName "AttentionTimeOS"
     Write-Host "OK: scheduled task 'AttentionTimeOS' created (SYSTEM, at startup)." -ForegroundColor Green
 }
@@ -145,7 +148,11 @@ Write-Host "OK: shared display-state dir $DisplayStateDir (Users:Modify)." -Fore
 $OverlayAction = New-ScheduledTaskAction -Execute $Python -Argument "`"$InstallDir\overlay_host.py`""
 $OverlayTrigger = New-ScheduledTaskTrigger -AtLogOn
 $OverlayPrincipal = New-ScheduledTaskPrincipal -GroupId "Users" -RunLevel Limited
-Register-ScheduledTask -TaskName "AttentionTimeOS-Overlay" -Action $OverlayAction -Trigger $OverlayTrigger -Principal $OverlayPrincipal -Force | Out-Null
+# -MultipleInstances Parallel is load-bearing (2026-12-23): the
+# default IgnoreNew gave the overlay only to whichever user logged
+# on first; Charlie's session got no countdown after a reboot.
+$OverlaySettings = New-ScheduledTaskSettingsSet -MultipleInstances Parallel -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Register-ScheduledTask -TaskName "AttentionTimeOS-Overlay" -Action $OverlayAction -Trigger $OverlayTrigger -Principal $OverlayPrincipal -Settings $OverlaySettings -Force | Out-Null
 Write-Host "OK: overlay task created (runs at logon in the user session)." -ForegroundColor Green
 
 Write-Host ""

@@ -26,6 +26,7 @@ from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
 from version import APP_VERSION
+from winapi import list_monitor_rects
 
 # WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
 WM_POWERBROADCAST = 0x0218
@@ -114,7 +115,52 @@ class DisplayPowerWatcher:
             pass
         return None
 
+    def _is_foreground_session(self) -> bool:
+        """True if this overlay's session is the one on the physical
+        console. With MultipleInstances=Parallel (v0.3.1) an overlay
+        runs in EVERY logged-on session; only the foreground one may
+        write the shared display report, or a background session's
+        stale "on" would fight the foreground's "off" (and its idle
+        time is the wrong session's). Off Windows / on any failure:
+        True (write — fail closed)."""
+        if os.name != "nt":
+            return True
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            own = ctypes.c_ulong(0)
+            if not kernel32.ProcessIdToSessionId(
+                    kernel32.GetCurrentProcessId(), ctypes.byref(own)):
+                return True
+            console = kernel32.WTSGetActiveConsoleSessionId()
+            return console == 0xFFFFFFFF or own.value == console
+        except Exception:
+            return True
+
+    def _nudge_cursor(self) -> None:
+        """Force the cursor plane to redraw after displays wake.
+
+        Waking from monitor-power-off (熄屏听, then Esc) left the
+        mouse pointer invisible on the real laptop (2026-12-23) and
+        the user had to reboot. Moving the cursor 1px and back
+        forces Windows to repaint it. Best-effort."""
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            pt = wintypes.POINT()
+            user32 = ctypes.windll.user32
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                user32.SetCursorPos(pt.x + 1, pt.y)
+                user32.SetCursorPos(pt.x, pt.y)
+            user32.ShowCursor(True)
+        except Exception:
+            pass
+
     def _write_report(self) -> None:
+        if not self._is_foreground_session():
+            return
         try:
             write_display_state(self.report_path, self._on,
                                 monotonic_ms(), idle_ms=self._idle_ms())
@@ -131,8 +177,11 @@ class DisplayPowerWatcher:
         on = parse_console_display_state(guid_bytes, data)
         if on is None:
             return
+        was_on = self._on
         self._on = on
         self._write_report()
+        if on and not was_on and self._is_foreground_session():
+            self._nudge_cursor()
 
     def _run(self) -> None:
         try:
@@ -247,33 +296,58 @@ class CountdownOverlay:
     def __init__(self, on_screen_off, on_parent_mode_request):
         self.root = tk.Tk()
         self.root.title("Attention Time")
-        self.root.attributes("-topmost", True)
-        self.root.overrideredirect(True)  # no title bar / close button
-        self.root.configure(bg="#1f2937")
-        w, h = 220, 84
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.root.geometry(f"{w}x{h}+{sw - w - 16}+{sh - h - 48}")
-        self.label = tk.Label(self.root, text="剩余 --:--", fg="white",
-                              bg="#1f2937", font=("Segoe UI", 16, "bold"))
-        self.label.pack(pady=(6, 0))
+        # One countdown window per monitor: display arrangement is
+        # per-user, and positioning from the primary screen alone put
+        # the box on the dark laptop panel in Charlie's account after
+        # a reboot (2026-12-23) while it showed fine in the parent's.
+        rects = list_monitor_rects()
+        self._labels = []
+        self.version_label = None
+        if len(rects) <= 1:
+            windows = [self.root]
+            sw, sh = (self.root.winfo_screenwidth(),
+                      self.root.winfo_screenheight())
+            positions = [(sw - 220 - 16, sh - 84 - 48)]
+        else:
+            self.root.withdraw()
+            windows = []
+            positions = []
+            for (x, y, mw, mh) in rects:
+                win = tk.Toplevel(self.root)
+                windows.append(win)
+                positions.append((x + mw - 220 - 16, y + mh - 84 - 48))
+        for win, (px, py) in zip(windows, positions):
+            win.attributes("-topmost", True)
+            win.overrideredirect(True)  # no title bar / close button
+            win.configure(bg="#1f2937")
+            win.geometry(f"220x84+{px}+{py}")
+            label = tk.Label(win, text="剩余 --:--", fg="white",
+                             bg="#1f2937", font=("Segoe UI", 16, "bold"))
+            label.pack(pady=(6, 0))
+            self._labels.append(label)
+            # Version, visible without opening any settings
+            # (2026-12-06 rule: every build must be identifiable).
+            version_label = tk.Label(win, text=f"v{APP_VERSION}",
+                                     fg="#9ca3af", bg="#1f2937",
+                                     font=("Segoe UI", 8))
+            version_label.pack()
+            if self.version_label is None:
+                self.version_label = version_label
+            btn_row = tk.Frame(win, bg="#1f2937")
+            btn_row.pack()
+            tk.Button(btn_row, text="熄屏听", command=on_screen_off,
+                      bg="#374151", fg="white",
+                      font=("Segoe UI", 9)).pack(side="left", padx=4)
+            tk.Button(btn_row, text="家长",
+                      command=on_parent_mode_request,
+                      bg="#374151", fg="white",
+                      font=("Segoe UI", 9)).pack(side="left", padx=4)
+        self.label = self._labels[0]
         self._remaining = 0
         self._paused = False
         self._unknown = True  # no status report yet: show "--:--", never
         # a stale number presented as current (see overlay_host).
         self._lock = None  # the live LockScreen, if one is shown
-        # Version, visible without opening any settings (2026-12-06 rule:
-        # every build must be identifiable on the running app). Small grey
-        # text under the countdown.
-        self.version_label = tk.Label(self.root, text=f"v{APP_VERSION}",
-                                      fg="#9ca3af", bg="#1f2937",
-                                      font=("Segoe UI", 8))
-        self.version_label.pack()
-        btn_row = tk.Frame(self.root, bg="#1f2937")
-        btn_row.pack()
-        tk.Button(btn_row, text="熄屏听", command=on_screen_off,
-                  bg="#374151", fg="white", font=("Segoe UI", 9)).pack(side="left", padx=4)
-        tk.Button(btn_row, text="家长", command=on_parent_mode_request,
-                  bg="#374151", fg="white", font=("Segoe UI", 9)).pack(side="left", padx=4)
         self._stop = threading.Event()
 
     def _render(self) -> None:
@@ -292,7 +366,9 @@ class CountdownOverlay:
             text = f"已暂停 · 剩余 {format_remaining(self._remaining)}"
         else:
             text = f"剩余 {format_remaining(self._remaining)}"
-        self.root.after(0, lambda: self.label.config(text=text))
+        labels = list(self._labels)
+        self.root.after(0, lambda: [lb.config(text=text)
+                                    for lb in labels])
 
     def set_remaining(self, seconds: int, paused: bool = False) -> None:
         self._remaining = max(0, int(seconds))
@@ -402,6 +478,25 @@ class LockScreen:
         self.root.configure(bg="#111827")
         self.root.protocol("WM_DELETE_WINDOW", lambda: None)
         self.root.bind("<Alt-F4>", lambda e: "break")
+        # Cover every other monitor too: -fullscreen only covers the
+        # primary, and per-user display arrangement can put the
+        # primary on the dark laptop panel (2026-12-23). The PIN UI
+        # stays on the primary; other screens get a plain cover.
+        self._covers = []
+        for (x, y, mw, mh) in list_monitor_rects():
+            if x <= 0 < x + mw and y <= 0 < y + mh:
+                continue  # primary: root fullscreen covers it
+            cover = tk.Toplevel(self.root)
+            cover.attributes("-topmost", True)
+            cover.overrideredirect(True)
+            cover.configure(bg="#111827")
+            cover.geometry(f"{mw}x{mh}+{x}+{y}")
+            cover.protocol("WM_DELETE_WINDOW", lambda: None)
+            cover.bind("<Alt-F4>", lambda e: "break")
+            tk.Label(cover, text="今天的时间用完了", fg="white",
+                     bg="#111827",
+                     font=("Segoe UI", 28, "bold")).pack(pady=80)
+            self._covers.append(cover)
         frame = tk.Frame(self.root, bg="#111827")
         frame.place(relx=0.5, rely=0.45, anchor="center")
         tk.Label(frame, text="今天的时间用完了", fg="white", bg="#111827",

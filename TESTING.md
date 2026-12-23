@@ -16,9 +16,18 @@ Results recorded at build time (re-run to confirm on your machine):
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
-  `test_installer_defaults.py`: **169 tests, all
-  passing** (was 168). New coverage in this build (v0.2.9,
-  WTSINFOEXW offset fix from live v0.2.8 diagnostics):
+  `test_installer_defaults.py`: **173 tests, all
+  passing** (was 170). New coverage in this build (v0.3.1,
+  overlay task settings + foreground-only display report):
+  - Overlay task: MultipleInstances Parallel (IgnoreNew default
+    gave the countdown only to the first logged-on user), battery
+    start allowed, no 72h limit — in setup_gui.py and install.ps1.
+  - Only the foreground session's watcher writes display_state.
+  - Previous build (v0.3.0, multi-monitor overlay):
+  - Countdown window on every monitor and lock-screen covers on
+    non-primary monitors (per-user display arrangement hid the
+    countdown on the dark laptop panel in Charlie's account).
+  - Previous build (v0.2.9, WTSINFOEXW offset fix):
   - parse_session_info_ex reads SessionFlags at +16 (Level1 starts
     at +8); the old +12 read SessionState=0/WTSActive as "locked",
     freezing the countdown in Charlie's unlocked session.
@@ -112,8 +121,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.2.9"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.2.9`
+  - Version: `APP_VERSION = "0.3.1"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.3.1`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -291,10 +300,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.2.9".
-- [ ] The countdown overlay shows "v0.2.9" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.2.9".
-- [ ] The parent panel's device table shows "笔记本版本 v0.2.9" for the
+- [ ] The installer window title shows "Attention Time OS v0.3.1".
+- [ ] The countdown overlay shows "v0.3.1" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.3.1".
+- [ ] The parent panel's device table shows "笔记本版本 v0.3.1" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -364,5 +373,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.2.9
+  verified by reading only; confirm the installer title shows v0.3.1
   on the real laptop (checklist F6).

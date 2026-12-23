@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.9). The installer window title shows it, and the
+(this build: 0.3.1). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.9):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.3.1):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -409,14 +409,21 @@ class Installer:
                     self.log(f"WARNING: nssm start failed ({r.stderr.strip()}); "
                              "falling back to a Scheduled Task.")
         if not installed_as_service:
+            # Settings matter (2026-12-23): task defaults refuse to
+            # start on battery, stop when switching to battery, and
+            # kill the task after 72 hours -- each silently unmeters
+            # the machine. Override all three.
             ps = (
                 "$A = New-ScheduledTaskAction -Execute "
                 f"'{agent_exe}' -Argument '--no-ui'; "
                 "$T = New-ScheduledTaskTrigger -AtStartup; "
                 "$P = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' "
                 "-LogonType ServiceAccount -RunLevel Highest; "
+                "$S = New-ScheduledTaskSettingsSet "
+                "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                "-ExecutionTimeLimit (New-TimeSpan -Seconds 0); "
                 f"Register-ScheduledTask -TaskName '{SERVICE_NAME}' -Action $A "
-                "-Trigger $T -Principal $P -Force | Out-Null; "
+                "-Trigger $T -Principal $P -Settings $S -Force | Out-Null; "
                 f"Start-ScheduledTask -TaskName '{SERVICE_NAME}'"
             )
             r = run_ps(ps)
@@ -446,13 +453,21 @@ class Installer:
                      "would run unmetered. Reinstall with nssm.exe present.")
 
         self.log("Creating the overlay logon task ...")
+        # -MultipleInstances Parallel is load-bearing (2026-12-23):
+        # the default (IgnoreNew) meant whichever user logged on
+        # first got the only overlay — after a reboot the parent
+        # logged on first, so Charlie's session never got a
+        # countdown at all. Battery/72-hour defaults overridden too.
         ps = (
             "$A = New-ScheduledTaskAction -Execute "
             f"'{overlay_exe}'; "
             "$T = New-ScheduledTaskTrigger -AtLogOn; "
             "$P = New-ScheduledTaskPrincipal -GroupId 'Users' -RunLevel Limited; "
+            "$S = New-ScheduledTaskSettingsSet -MultipleInstances Parallel "
+            "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+            "-ExecutionTimeLimit (New-TimeSpan -Seconds 0); "
             f"Register-ScheduledTask -TaskName '{OVERLAY_TASK}' -Action $A "
-            "-Trigger $T -Principal $P -Force | Out-Null"
+            "-Trigger $T -Principal $P -Settings $S -Force | Out-Null"
         )
         r = run_ps(ps)
         if r.returncode != 0:
@@ -696,7 +711,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2, still current in 0.2.9): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.3.1): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

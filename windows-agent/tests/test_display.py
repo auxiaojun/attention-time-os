@@ -188,8 +188,25 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.2.9")
+        self.assertEqual(APP_VERSION, "0.3.1")
         self.assertIsNotNone(ov.version_label)
+
+    def test_countdown_on_every_monitor(self):
+        # Per-user display arrangement put the countdown on the dark
+        # laptop panel in Charlie's account (2026-12-23): with two
+        # monitors there must be a window on each.
+        overlay, tk_mock = self._mock_tk()
+        rects = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)]
+        with mock.patch.object(overlay, "tk", tk_mock), \
+                mock.patch.object(overlay, "list_monitor_rects",
+                                  return_value=rects):
+            ov = overlay.CountdownOverlay(lambda: None, lambda: None)
+        self.assertEqual(tk_mock.Toplevel.call_count, 2)
+        self.assertEqual(len(ov._labels), 2)
+        geoms = [c.args[0] for c in
+                 tk_mock.Toplevel.return_value.geometry.call_args_list]
+        self.assertIn("220x84+1684+948", geoms)    # monitor 1 BR
+        self.assertIn("220x84+4244+1308", geoms)   # monitor 2 BR
 
     def test_lock_screen_shows_version_and_lockout_ui(self):
         overlay, tk_mock = self._mock_tk()
@@ -218,7 +235,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.2.9" in t for t in texts))
+            self.assertTrue(any("v0.3.1" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -254,7 +271,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.2.9: the overlay reports user-session idle in the display
+    """v0.3.1: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -316,6 +333,52 @@ class TestParseSessionInfoEx(unittest.TestCase):
         self.assertEqual(parse_session_info_ex(self._buf(8, 0, 0)),
                          (8, 0, 0))
         self.assertIsNone(parse_session_info_ex(b"\x01\x00\x00"))
+
+
+class TestOverlayTaskSettings(unittest.TestCase):
+    """Scheduled-task defaults regression (2026-12-23): without
+    explicit settings the overlay task used IgnoreNew (only the
+    first logged-on user got a countdown — Charlie got none after
+    a reboot), refused to start on battery, and died after 72h."""
+
+    def test_setup_gui_task_settings(self):
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "setup_gui.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("-MultipleInstances Parallel", src)
+        self.assertEqual(src.count("-AllowStartIfOnBatteries"), 2)
+        self.assertEqual(src.count("-DontStopIfGoingOnBatteries"), 2)
+        self.assertEqual(
+            src.count("-ExecutionTimeLimit (New-TimeSpan -Seconds 0)"), 2)
+        self.assertEqual(src.count("-Settings $S"), 2)
+
+    def test_install_ps1_task_settings(self):
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "install.ps1"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("-MultipleInstances Parallel", src)
+        self.assertEqual(src.count("-AllowStartIfOnBatteries"), 2)
+        self.assertIn("-Settings $OverlaySettings", src)
+
+
+class TestWatcherForegroundGate(unittest.TestCase):
+    """Parallel overlays (v0.3.1): only the foreground session's
+    watcher may write the shared display report."""
+
+    def test_background_session_does_not_write(self):
+        import tempfile
+        import overlay
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "display_state.json")
+        watcher = overlay.DisplayPowerWatcher(path)
+        with mock.patch.object(watcher, "_is_foreground_session",
+                               return_value=False):
+            watcher._write_report()
+        self.assertFalse(os.path.exists(path))
+        with mock.patch.object(watcher, "_is_foreground_session",
+                               return_value=True):
+            watcher._write_report()
+        self.assertTrue(os.path.exists(path))
 
 
 class TestSessionZeroGuards(unittest.TestCase):
