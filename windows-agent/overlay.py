@@ -472,7 +472,7 @@ class CountdownOverlay:
             windows = [self.root]
             sw, sh = (self.root.winfo_screenwidth(),
                       self.root.winfo_screenheight())
-            positions = [(sw - 220 - 16, sh - 84 - 48)]
+            positions = [(sw - 300 - 16, sh - 84 - 48)]
         else:
             self.root.withdraw()
             windows = []
@@ -480,12 +480,12 @@ class CountdownOverlay:
             for (x, y, mw, mh) in rects:
                 win = tk.Toplevel(self.root)
                 windows.append(win)
-                positions.append((x + mw - 220 - 16, y + mh - 84 - 48))
+                positions.append((x + mw - 300 - 16, y + mh - 84 - 48))
         for win, (px, py) in zip(windows, positions):
             win.attributes("-topmost", True)
             win.overrideredirect(True)  # no title bar / close button
             win.configure(bg="#1f2937")
-            win.geometry(f"220x84+{px}+{py}")
+            win.geometry(f"300x84+{px}+{py}")  # wide enough for 家长模式 text
             label = tk.Label(win, text="剩余 --:--", fg="white",
                              bg="#1f2937", font=("Segoe UI", 16, "bold"))
             label.pack(pady=(6, 0))
@@ -528,9 +528,9 @@ class CountdownOverlay:
         if self._unknown:
             text = "剩余 --:--"
         elif getattr(self, "_parent_mode", False):
-            text = f"家长模式 · 剩余 {format_remaining(self._remaining)}"
+            text = f"家长模式 {format_remaining(self._remaining)}"
         elif self._paused:
-            text = f"已暂停 · 剩余 {format_remaining(self._remaining)}"
+            text = f"已暂停 {format_remaining(self._remaining)}"
         else:
             text = f"剩余 {format_remaining(self._remaining)}"
         labels = list(self._labels)
