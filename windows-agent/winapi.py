@@ -96,6 +96,25 @@ def unregister_safe_boot(service_name: str) -> bool:
         return False
 
 
+def parse_session_info_ex(raw: bytes) -> tuple[int, int, int] | None:
+    """(SessionId, SessionState, SessionFlags) from a WTSINFOEXW
+    buffer, or None if too short.
+
+    Layout (verified against live diagnostics 2026-12-23): DWORD
+    Level at +0, then 4 bytes of padding — WTSINFOEX_LEVEL1_W
+    contains LARGE_INTEGER fields, so the union is 8-byte aligned
+    and Level1 starts at +8, NOT +4. SessionId +8, SessionState
+    +12, SessionFlags +16. v0.2.5-v0.2.8 read flags at +12, which
+    is actually SessionState (0 = WTSActive while Charlie sat at
+    his unlocked desktop), so the agent believed the workstation
+    was permanently locked and never counted a second."""
+    if len(raw) < 20:
+        return None
+    import struct
+    session_id, state, flags = struct.unpack_from("<Iii", raw, 8)
+    return int(session_id), int(state), int(flags)
+
+
 class WinApi:
     """Real Windows calls. Safe no-ops / fallbacks off Windows."""
 
@@ -258,9 +277,10 @@ class WinApi:
         except Exception:
             return ""
 
-    def _session_info_ex(self) -> tuple[int, int] | None:
-        """(SessionState, SessionFlags) for the console session, or
-        None if the query failed. Raw values, for diagnostics."""
+    def _session_info_ex(self) -> tuple[int, int, int] | None:
+        """(SessionId, SessionState, SessionFlags) for the console
+        session, or None if the query failed. Raw values, for
+        diagnostics. Offsets: see parse_session_info_ex."""
         sid = self._console_session_id()
         if sid is None:
             return None
@@ -270,15 +290,9 @@ class WinApi:
                 return None
             buf, nbytes = got
             try:
-                # WTSINFOEXW: DWORD Level; then WTSINFOEX_LEVEL1_W
-                # { ULONG SessionId; WTS_CONNECTSTATE_CLASS
-                #   SessionState; LONG SessionFlags; }
-                if nbytes < 16:
-                    return None
                 import ctypes
-                state = ctypes.c_long.from_address(buf.value + 8).value
-                flags = ctypes.c_long.from_address(buf.value + 12).value
-                return int(state), int(flags)
+                return parse_session_info_ex(
+                    ctypes.string_at(buf.value, nbytes))
             finally:
                 self._ctypes.windll.wtsapi32.WTSFreeMemory(buf)
         except Exception:
@@ -298,7 +312,7 @@ class WinApi:
         info = self._session_info_ex()
         if info is None:
             return False
-        return info[1] == self._WTS_SESSIONSTATE_LOCK
+        return info[2] == self._WTS_SESSIONSTATE_LOCK
 
     def diagnostics(self) -> dict:
         """What the metering gates actually see, for the heartbeat.
@@ -322,8 +336,9 @@ class WinApi:
             "console_session_id": (self._console_session_id()
                                    if self._is_windows else None),
             "console_username": self.active_username(),
-            "session_state": info[0] if info else None,
-            "session_flags": info[1] if info else None,
+            "struct_session_id": info[0] if info else None,
+            "session_state": info[1] if info else None,
+            "session_flags": info[2] if info else None,
             "workstation_locked": self.is_workstation_locked(),
             "display_on": self.display_on(),
             "display_report_on": (bool(report["on"])

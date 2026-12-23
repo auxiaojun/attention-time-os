@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.2.8")
+        self.assertEqual(APP_VERSION, "0.2.9")
         self.assertIsNotNone(ov.version_label)
 
     def test_lock_screen_shows_version_and_lockout_ui(self):
@@ -218,7 +218,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.2.8" in t for t in texts))
+            self.assertTrue(any("v0.2.9" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -254,7 +254,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.2.8: the overlay reports user-session idle in the display
+    """v0.2.9: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -293,9 +293,34 @@ class TestIdleReport(unittest.TestCase):
         self.assertNotIn("idle_ms", report)
 
 
+class TestParseSessionInfoEx(unittest.TestCase):
+    """WTSINFOEXW layout regression (live diagnostics 2026-12-23).
+
+    Level1 starts at +8 (8-byte-aligned union), so SessionFlags is
+    at +16. Reading +12 gets SessionState — 0 (WTSActive) at
+    Charlie's unlocked desktop — which the agent took for
+    "locked" and never counted. Live diag that proved it:
+    console_session_id=8, value@+8=8, value@+12=0."""
+
+    def _buf(self, session_id, state, flags):
+        import struct
+        return struct.pack("<II Iii", 1, 0, session_id, state, flags) \
+            + b"\x00" * 64
+
+    def test_offsets(self):
+        from winapi import parse_session_info_ex
+        # Charlie at his unlocked desktop: Active, flags=unlock(1).
+        self.assertEqual(parse_session_info_ex(self._buf(8, 0, 1)),
+                         (8, 0, 1))
+        # Locked: flags=lock(0) must not be confused with state.
+        self.assertEqual(parse_session_info_ex(self._buf(8, 0, 0)),
+                         (8, 0, 0))
+        self.assertIsNone(parse_session_info_ex(b"\x01\x00\x00"))
+
+
 class TestSessionZeroGuards(unittest.TestCase):
-    """v0.2.8 regression guard: the agent is a SYSTEM service in
-    session 0. v0.2.8 asked session 0 who was logged on
+    """v0.2.4 regression guard: the agent is a SYSTEM service in
+    session 0. v0.2.4 asked session 0 who was logged on
     (getpass.getuser() -> "SYSTEM"), whether the workstation was
     locked (OpenInputDesktop), locked it with LockWorkStation, and
     measured idle with GetLastInputInfo — all session-0 answers, so
