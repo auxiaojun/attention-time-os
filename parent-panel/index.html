@@ -68,6 +68,8 @@
     <button id="addTimeBtn">应用</button>
     <button id="lockBtn" class="danger">立即锁定</button>
     <button id="unlockBtn" class="ghost">解除锁定</button>
+    <div id="addTimeMsg" class="muted" style="margin-top:8px"></div>
+    <p class="muted">正数加时间、负数减时间。「立即锁定」= 不管还剩多少时间，马上锁住查理的电脑（约 60 秒内生效）；「解除锁定」取消这个强制锁。时间归零时也会自动锁，那个不用手动。</p>
   </div>
 
   <div class="card">
@@ -137,6 +139,7 @@ async function refresh() {
     `<tr><td>${x.device_id}</td><td>${x.app_label || x.app_id}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
   $('actionsBody').innerHTML = (d.recent_actions||[]).map(x =>
     `<tr><td>${x.action}</td><td>${x.detail||''}</td><td>${new Date(x.created_at*1000).toLocaleTimeString()}</td></tr>`).join('') || '<tr><td>无记录</td></tr>';
+  return d;
 }
 $('loginBtn').onclick = async () => {
   const username = $('username').value.trim();
@@ -186,11 +189,28 @@ $('changePinBtn').onclick = async () => {
 };
 $('refreshBtn').onclick = () => refresh().catch(e => alert(e.message));
 $('logoutBtn').onclick = () => { sessionStorage.clear(); location.reload(); };
-$('addTimeBtn').onclick = async () => {
-  try { await api('/parent/add-time', { method: 'POST', body: JSON.stringify({ delta_minutes: Number($('deltaMin').value), reason: $('deltaReason').value }) }); await refresh(); }
-  catch (e) { alert(e.message); }
-};
-$('lockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: true }) }); await refresh(); } catch (e) { alert(e.message); } };
+async function busy(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try { await fn(); } finally { btn.disabled = false; }
+}
+$('addTimeBtn').onclick = () => busy($('addTimeBtn'), async () => {
+  const msg = $('addTimeMsg');
+  const delta = Number($('deltaMin').value);
+  if (!delta) { msg.textContent = '分钟数不能是 0。'; return; }
+  msg.textContent = '提交中…';
+  try {
+    await api('/parent/add-time', { method: 'POST', body: JSON.stringify({ delta_minutes: delta, reason: $('deltaReason').value }) });
+    const d = await refresh();
+    msg.textContent = (delta > 0 ? '已加 ' : '已减 ') + Math.abs(delta) + ' 分钟。今日剩余 ' + fmt(d.pool.remaining_seconds) + '。';
+  } catch (e) { msg.textContent = '失败：' + e.message; }
+});
+$('lockBtn').onclick = () => busy($('lockBtn'), async () => {
+  const msg = $('addTimeMsg');
+  msg.textContent = '提交中…';
+  try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: true }) }); await refresh(); msg.textContent = '已发出锁定。查理的电脑约 60 秒内锁住。'; }
+  catch (e) { msg.textContent = '失败：' + e.message; }
+});
 $('pauseBtn').onclick = async () => {
   const msg = $('pauseMsg');
   const target = !pausedNow;
@@ -201,7 +221,12 @@ $('pauseBtn').onclick = async () => {
     msg.textContent = target ? '已暂停。电脑约 60 秒内停止计时，不锁电脑；午夜自动恢复。' : '已恢复计时。电脑约 60 秒内继续计时。';
   } catch (e) { msg.textContent = '保存失败：' + e.message; }
 };
-$('unlockBtn').onclick = async () => { try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: false }) }); await refresh(); } catch (e) { alert(e.message); } };
+$('unlockBtn').onclick = () => busy($('unlockBtn'), async () => {
+  const msg = $('addTimeMsg');
+  msg.textContent = '提交中…';
+  try { await api('/parent/lock', { method: 'POST', body: JSON.stringify({ locked: false }) }); await refresh(); msg.textContent = '已解除强制锁定。'; }
+  catch (e) { msg.textContent = '失败：' + e.message; }
+});
 $('limitBtn').onclick = async () => {
   // Phase 1: "set today's limit" = one adjustment bringing base+adjustments to the target.
   try {

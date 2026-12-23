@@ -414,6 +414,12 @@ class DayState:
     lease_remaining_seconds: int = 0
     lease_id: int | None = None
     parent_locked: bool = False
+    # Parent entered the PIN on the lock screen while a panel forced
+    # lock was on: suppress that forced lock locally until the server
+    # flag is seen off (then a later panel lock works again). Without
+    # this, PIN unlock -> Windows login -> tick re-locks instantly,
+    # looping forever (found live 2026-12-23).
+    parent_lock_suppressed: bool = False
     warnings_fired: tuple[int, ...] = ()
     # Paused by the parent in the panel (POST /parent/pause): metering
     # stops but the computer stays usable — this is NOT a lock. Per-day:

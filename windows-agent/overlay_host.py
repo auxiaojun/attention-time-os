@@ -100,7 +100,8 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
     try:
         if status_is_fresh(status, now_mono_ms):
             overlay.set_remaining(status["remaining_seconds"],
-                                  status["paused"])
+                                  status["paused"],
+                                  status.get("parent_mode", False))
         else:
             overlay.set_unknown()
     except Exception:
@@ -160,7 +161,8 @@ def main() -> int:
                 if watcher is not None else None)
 
     def on_parent():
-        pass  # PIN entry lives on the LockScreen, not the countdown.
+        if overlay is not None:
+            overlay.show_parent_pin(pin_attempt_via_pipe)
 
     overlay = CountdownOverlay(on_screen_off, on_parent)
 

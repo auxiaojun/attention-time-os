@@ -53,7 +53,7 @@ LOCK_FILE_NAME = "lock.json"
 # builds the payload itself, so callers cannot smuggle extra fields in.
 STATUS_KEYS = frozenset({
     "remaining_seconds", "paused", "locked", "date",
-    "agent_version", "monotonic_ms",
+    "agent_version", "monotonic_ms", "parent_mode",
 })
 
 
@@ -96,7 +96,7 @@ def _atomic_write_json(path: str, payload: dict) -> None:
 
 def write_service_status(path: str, *, remaining_seconds: int, paused: bool,
                          locked: bool, date: str, agent_version: str,
-                         now_mono_ms: int) -> None:
+                         now_mono_ms: int, parent_mode: bool = False) -> None:
     """Publish one status snapshot. Only the fixed, non-sensitive key
     set is ever written — there is no way to add extra fields."""
     _atomic_write_json(path, {
@@ -106,6 +106,7 @@ def write_service_status(path: str, *, remaining_seconds: int, paused: bool,
         "date": str(date),
         "agent_version": str(agent_version),
         "monotonic_ms": int(now_mono_ms),
+        "parent_mode": bool(parent_mode),
     })
 
 
@@ -138,6 +139,8 @@ def load_service_status(path: str) -> dict | None:
     if not isinstance(data["agent_version"], str) or not data["agent_version"]:
         return None
     if not _is_int(data["monotonic_ms"]) or data["monotonic_ms"] < 0:
+        return None
+    if not isinstance(data["parent_mode"], bool):
         return None
     return data
 

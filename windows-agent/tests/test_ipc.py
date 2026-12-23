@@ -32,7 +32,7 @@ from service_status import (STATUS_KEYS, default_lock_path,
 
 def _status_kwargs(**over):
     kw = {"remaining_seconds": 1800, "paused": False, "locked": False,
-          "date": "2026-12-06", "agent_version": "0.3.4",
+          "date": "2026-12-06", "agent_version": "0.3.5",
           "now_mono_ms": 100_000}
     kw.update(over)
     return kw
@@ -50,7 +50,7 @@ class TestServiceStatusFile(unittest.TestCase):
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertEqual(st["date"], "2026-12-06")
-        self.assertEqual(st["agent_version"], "0.3.4")
+        self.assertEqual(st["agent_version"], "0.3.5")
         self.assertEqual(st["monotonic_ms"], 100_000)
 
     def test_no_sensitive_keys_ever_written(self):
@@ -296,7 +296,7 @@ class TestAgentWritesStatusAndLock(unittest.TestCase):
         self.assertIsNotNone(st)
         self.assertEqual(st["remaining_seconds"], agent.state.remaining)
         self.assertEqual(st["date"], agent.state.date)
-        self.assertEqual(st["agent_version"], "0.3.4")
+        self.assertEqual(st["agent_version"], "0.3.5")
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertTrue(status_is_fresh(st, agent.api.monotonic_ms()))
@@ -358,7 +358,7 @@ class TestOverlayHostPoll(unittest.TestCase):
         ov = self._mock_overlay()
         overlay_host.poll_once(ov, status_path=status_path, lock_path=lock_path,
                                now_mono_ms=100_000)
-        ov.set_remaining.assert_called_once_with(1500, False)
+        ov.set_remaining.assert_called_once_with(1500, False, False)
         ov.set_unknown.assert_not_called()
         ov.show_lock.assert_not_called()
 
@@ -370,7 +370,7 @@ class TestOverlayHostPoll(unittest.TestCase):
         ov = self._mock_overlay()
         overlay_host.poll_once(ov, status_path=status_path, lock_path=lock_path,
                                now_mono_ms=100_000)
-        ov.set_remaining.assert_called_once_with(1500, True)
+        ov.set_remaining.assert_called_once_with(1500, True, False)
 
     def test_stale_status_shows_placeholder_never_old_number(self):
         import overlay_host
@@ -647,6 +647,59 @@ class TestAgentRelockGate(unittest.TestCase):
         agent.parent_mode = False
         agent.locked = False
         self.assertFalse(agent._should_relock())
+
+
+class TestPinUnlockSuppressesPanelLock(unittest.TestCase):
+    """Live bug 2026-12-23: panel forced lock on, parent typed PIN on
+    the lock screen, logged in, tick re-locked from the still-on
+    server flag — loop forever. PIN grant must suppress the panel
+    lock locally until the server flag is seen off."""
+
+    def _make_agent(self, tmp):
+        return TestAgentRelockGate()._make_agent(tmp)
+
+    def test_pin_grant_suppresses_and_tick_does_not_relock(self):
+        tmp = tempfile.mkdtemp()
+        agent = self._make_agent(tmp)
+        agent.state.parent_locked = True
+        agent.tick()
+        self.assertTrue(agent.locked)  # panel lock bites first
+        self.assertTrue(agent.try_parent_pin("1111"))
+        self.assertTrue(agent.state.parent_lock_suppressed)
+        agent.end_parent_mode()
+        agent.tick()
+        self.assertFalse(agent.locked)  # no loop
+
+    def test_suppression_clears_when_server_flag_off(self):
+        tmp = tempfile.mkdtemp()
+        agent = self._make_agent(tmp)
+        agent.state.parent_locked = True
+        agent.state.parent_lock_suppressed = True
+        # Simulate the heartbeat adoption block's rule directly via
+        # sync with a fake client returning locked=False.
+        class FakeClient:
+            def heartbeat(self, *a, **k):
+                return {"ok": True, "locked": False,
+                        "lease_id": 1, "lease_remaining_seconds": 1800,
+                        "consumed_seconds": 0, "remaining_seconds": 5400}
+        agent.client = FakeClient()
+        agent.sync()
+        self.assertFalse(agent.state.parent_locked)
+        self.assertFalse(agent.state.parent_lock_suppressed)
+
+    def test_parent_mode_survives_login_screen_lock(self):
+        tmp = tempfile.mkdtemp()
+        agent = self._make_agent(tmp)
+        agent.api._locked = True  # workstation at Windows login
+        agent.start_parent_mode()
+        agent.tick()
+        self.assertTrue(agent.parent_mode)  # not ended by login lock
+        agent.api._locked = False  # parent logged in
+        agent.tick()
+        self.assertTrue(agent.parent_mode)
+        agent.api._locked = True  # later real lock ends it
+        agent.tick()
+        self.assertFalse(agent.parent_mode)
 
 
 class TestOverlayHostLockUiHeartbeat(unittest.TestCase):

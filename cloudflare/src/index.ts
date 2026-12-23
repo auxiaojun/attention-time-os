@@ -240,9 +240,20 @@ async function deviceSettings(env: Env): Promise<UsernameSettings & Partial<PinS
   return pin ? { ...s, ...pin } : s;
 }
 
+// CORS: the parent panel is served from vercel.app and calls this
+// Worker cross-origin with X-Parent-Token; without preflight +
+// allow headers the browser blocks every panel request silently
+// (login button "does nothing", found live 2026-12-23).
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "X-Parent-Token, X-Device-Token, Content-Type",
+};
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
-    status, headers: { "content-type": "application/json" },
+    status,
+    headers: { "content-type": "application/json", ...CORS_HEADERS },
   });
 }
 function err(message: string, status = 400): Response {
@@ -374,6 +385,9 @@ async function poolState(env: Env, date: string): Promise<PoolState> {
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
     const url = new URL(req.url);
     const path = url.pathname;
     const now = new Date();

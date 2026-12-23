@@ -17,8 +17,12 @@ Results recorded at build time (re-run to confirm on your machine):
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
   `test_installer_defaults.py`: **176 tests, all
-  passing** (was 175). New coverage in this build (v0.3.4,
-  power-saving black cover; includes unreleased v0.3.3):
+  passing** (was 175). New coverage in this build (v0.3.5,
+  parent button PIN dialog + parent_mode in status; includes
+  v0.3.4 power-saving black cover):
+  - 家长 button opens PIN dialog (was a no-op stub); granted
+    starts parent mode, countdown shows 家长模式.
+  - Previous build (v0.3.4, power-saving black cover):
   - 熄屏听: black cover + external monitor DDC/CI off (VCP 0xD6=4,
     never 5) + internal panel brightness saved/set 0/restored,
     serialized with generation guard against rapid toggle races.
@@ -137,8 +141,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.3.4"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.3.4`
+  - Version: `APP_VERSION = "0.3.5"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.3.5`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -316,10 +320,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.3.4".
-- [ ] The countdown overlay shows "v0.3.4" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.3.4".
-- [ ] The parent panel's device table shows "笔记本版本 v0.3.4" for the
+- [ ] The installer window title shows "Attention Time OS v0.3.5".
+- [ ] The countdown overlay shows "v0.3.5" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.3.5".
+- [ ] The parent panel's device table shows "笔记本版本 v0.3.5" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -389,5 +393,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.3.4
+  verified by reading only; confirm the installer title shows v0.3.5
   on the real laptop (checklist F6).

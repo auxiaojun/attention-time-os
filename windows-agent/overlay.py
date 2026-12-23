@@ -527,6 +527,8 @@ class CountdownOverlay:
         """
         if self._unknown:
             text = "剩余 --:--"
+        elif getattr(self, "_parent_mode", False):
+            text = f"家长模式 · 剩余 {format_remaining(self._remaining)}"
         elif self._paused:
             text = f"已暂停 · 剩余 {format_remaining(self._remaining)}"
         else:
@@ -535,11 +537,80 @@ class CountdownOverlay:
         self.root.after(0, lambda: [lb.config(text=text)
                                     for lb in labels])
 
-    def set_remaining(self, seconds: int, paused: bool = False) -> None:
+    def set_remaining(self, seconds: int, paused: bool = False,
+                      parent_mode: bool = False) -> None:
         self._remaining = max(0, int(seconds))
         self._paused = bool(paused)
+        self._parent_mode = bool(parent_mode)
         self._unknown = False
         self._render()
+
+    def show_parent_pin(self, pin_attempt_fn) -> None:
+        """Parent-mode PIN dialog (家长 button). Until v0.3.5 the
+        button was a stub that did nothing — PIN entry only existed
+        on the lock screen. Same pipe + lockout as the lock screen;
+        granted starts parent mode (metering pauses, auto re-lock
+        on lock/switch/idle per agent rules)."""
+        if getattr(self, "_parent_dialog", None) is not None:
+            try:
+                self._parent_dialog.lift()
+                self._parent_dialog.focus_force()
+            except Exception:
+                pass
+            return
+        dlg = tk.Toplevel(self.root)
+        self._parent_dialog = dlg
+        dlg.title("家长模式")
+        dlg.attributes("-topmost", True)
+        dlg.configure(bg="#1f2937")
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        dlg.geometry(f"320x190+{(sw - 320) // 2}+{(sh - 190) // 2}")
+        tk.Label(dlg, text="输入家长 PIN", fg="white", bg="#1f2937",
+                 font=("Segoe UI", 14, "bold")).pack(pady=(14, 6))
+        entry = tk.Entry(dlg, show="•", font=("Segoe UI", 16), width=12,
+                         justify="center")
+        entry.pack(pady=6)
+        msg = tk.Label(dlg, text="", fg="#f87171", bg="#1f2937",
+                       font=("Segoe UI", 10))
+        msg.pack()
+        btn_row = tk.Frame(dlg, bg="#1f2937")
+        btn_row.pack(pady=8)
+
+        def close():
+            self._parent_dialog = None
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        def submit():
+            pin = entry.get().strip()
+            entry.delete(0, "end")
+            try:
+                result = pin_attempt_fn(pin)
+            except Exception:
+                result = "unavailable"
+            if result is True or result == "granted":
+                close()
+            elif result == "locked_out":
+                msg.config(text="输错太多次，请稍后再试。")
+            elif result == "unavailable":
+                msg.config(text="服务未响应，请用家长账号登录或面板加时。")
+            else:
+                msg.config(text="PIN 不正确")
+
+        tk.Button(btn_row, text="解锁", command=submit,
+                  font=("Segoe UI", 12), bg="#2563eb", fg="white").pack(
+                      side="left", padx=6)
+        tk.Button(btn_row, text="取消", command=close,
+                  font=("Segoe UI", 12), bg="#374151", fg="white").pack(
+                      side="left", padx=6)
+        entry.bind("<Return>", lambda e: submit())
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        try:
+            entry.focus_force()
+        except Exception:
+            pass
 
     def set_unknown(self) -> None:
         """No fresh status report: show the placeholder. Idempotent."""

@@ -130,7 +130,7 @@ BASE_DIR = _base_dir()
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(BASE_DIR, "state.bin")
 TICK_SECONDS = 1
-SYNC_SECONDS = 60
+SYNC_SECONDS = 15  # panel actions (lock/add-time/pause) land within ~15 s
 
 
 def load_config(path: str = CONFIG_PATH) -> dict:
@@ -204,6 +204,7 @@ class Agent:
             self.parent_usernames = tuple(p.lower() for p in self.state.parent_usernames)
         self.parent_mode = False
         self.parent_mode_since = 0.0
+        self._parent_mode_seen_unlocked = False
         self.locked = False
         self._used_since_sync = 0
         self._last_sync = time.monotonic()
@@ -401,7 +402,8 @@ class Agent:
                 self.status_path, remaining_seconds=self.state.remaining,
                 paused=self.state.paused, locked=self.locked,
                 date=self.state.date, agent_version=APP_VERSION,
-                now_mono_ms=self.api.monotonic_ms())
+                now_mono_ms=self.api.monotonic_ms(),
+                parent_mode=self.parent_mode)
         except Exception:
             pass
 
@@ -445,7 +447,15 @@ class Agent:
         # Parent mode expiry: lock / switch / idle.
         if self.parent_mode:
             idle = self.api.last_input_idle_ms() / 1000.0
-            if self.api.is_workstation_locked() or idle >= PARENT_MODE_IDLE_TIMEOUT_SECONDS:
+            ws_locked = self.api.is_workstation_locked()
+            if not ws_locked:
+                self._parent_mode_seen_unlocked = True
+            # PIN is typed on the lock screen while the workstation is
+            # still locked (Windows login comes next): ending parent
+            # mode on that lock would re-lock before the parent even
+            # logs in. Only a lock AFTER an unlocked desktop ends it.
+            if (ws_locked and self._parent_mode_seen_unlocked) or \
+                    idle >= PARENT_MODE_IDLE_TIMEOUT_SECONDS:
                 self.end_parent_mode()
         display_on = self.api.display_on()
         charlie = self.is_charlie()
@@ -469,12 +479,14 @@ class Agent:
         # free window; a lease with remaining credit still spends normally.
         # On a normal boot lease_issued is False until the first heartbeat
         # issues a lease (run() syncs immediately, so this grace is ~0 s).
+        eff_parent_locked = (self.state.parent_locked
+                             and not self.state.parent_lock_suppressed)
         if should_lock(self.state.remaining, self.state.lease_remaining_seconds,
-                       self.state.parent_locked, charlie, display_on,
+                       eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
                        paused=paused):
             self.do_lock()
-        elif self.locked and self.state.remaining > 0 and not self.state.parent_locked:
+        elif self.locked and self.state.remaining > 0 and not eff_parent_locked:
             # Remote add-time cleared the lock: the overlay is dismissed by
             # the UI thread when it next polls; here we just clear the flag.
             self.locked = False
@@ -577,7 +589,14 @@ class Agent:
     def start_parent_mode(self) -> None:
         self.parent_mode = True
         self.parent_mode_since = time.monotonic()
+        self._parent_mode_seen_unlocked = False
         self.locked = False
+        # PIN unlock overrides a panel forced lock locally (see
+        # DayState.parent_lock_suppressed); the panel flag itself is
+        # cleared by the parent pressing 解除锁定, which re-arms it.
+        if self.state.parent_locked:
+            self.state.parent_lock_suppressed = True
+            self.store.save(self.state)
         # The lock just cleared: publish it now so the production
         # overlay dismisses the LockScreen within ~1 s (next tick too).
         self._write_status()
@@ -683,6 +702,8 @@ class Agent:
                 )
             if "locked" in resp:
                 self.state.parent_locked = bool(resp["locked"])
+                if not self.state.parent_locked:
+                    self.state.parent_lock_suppressed = False
             self.store.save(self.state)
 
     def _warn(self, threshold_seconds: int) -> None:
@@ -757,7 +778,10 @@ def main() -> int:
                         if _watcher is not None else None)
 
             def _on_parent():
-                pass  # PIN entry lives on the LockScreen, not the countdown.
+                ov = _overlay_holder.get("overlay")
+                if ov is not None:
+                    ov.show_parent_pin(
+                        lambda pin: agent.try_parent_pin(pin))
             overlay = CountdownOverlay(_on_screen_off, _on_parent)
             _overlay_holder["overlay"] = overlay
             agent.overlay = overlay  # type: ignore[attr-defined]
