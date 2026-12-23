@@ -742,17 +742,18 @@ def main() -> int:
             from overlay import CountdownOverlay, start_display_power_watcher
             import threading as _t
 
+            _watcher = start_display_power_watcher(
+                default_display_state_path())
+
             def _on_screen_off():
+                # Hold awake before displays off (Modern Standby
+                # would otherwise sleep the whole machine).
+                if _watcher is not None:
+                    _watcher.hold_awake(True)
                 api.screen_off_mode()
 
             def _on_parent():
                 pass  # PIN entry lives on the LockScreen, not the countdown.
-
-            # The display-power watcher reports GUID_CONSOLE_DISPLAY_STATE
-            # changes to the shared file the service polls (see
-            # display_state.py). Without it, display_on() falls back to
-            # "on" (fail closed) and 熄屏听 would not pause metering.
-            start_display_power_watcher(default_display_state_path())
             overlay = CountdownOverlay(_on_screen_off, _on_parent)
             agent.overlay = overlay  # type: ignore[attr-defined]
             _t.Thread(target=overlay.run, daemon=True).start()

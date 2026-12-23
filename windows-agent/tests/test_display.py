@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.3.1")
+        self.assertEqual(APP_VERSION, "0.3.2")
         self.assertIsNotNone(ov.version_label)
 
     def test_countdown_on_every_monitor(self):
@@ -235,7 +235,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.3.1" in t for t in texts))
+            self.assertTrue(any("v0.3.2" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -271,7 +271,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.3.1: the overlay reports user-session idle in the display
+    """v0.3.2: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -362,7 +362,7 @@ class TestOverlayTaskSettings(unittest.TestCase):
 
 
 class TestWatcherForegroundGate(unittest.TestCase):
-    """Parallel overlays (v0.3.1): only the foreground session's
+    """Parallel overlays (v0.3.2): only the foreground session's
     watcher may write the shared display report."""
 
     def test_background_session_does_not_write(self):
@@ -379,6 +379,47 @@ class TestWatcherForegroundGate(unittest.TestCase):
                                return_value=True):
             watcher._write_report()
         self.assertTrue(os.path.exists(path))
+
+
+class TestAwakeHold(unittest.TestCase):
+    """熄屏听 must not sleep the machine (2026-12-23): SC_MONITORPOWER
+    off dropped the laptop into Modern Standby (power LED blinking,
+    music stopped). The watcher holds ES_SYSTEM_REQUIRED from a
+    dedicated thread, set before displays off, cleared on wake."""
+
+    def test_hold_set_and_clear(self):
+        import tempfile
+        import time as _time
+        import overlay
+        watcher = overlay.DisplayPowerWatcher(
+            os.path.join(tempfile.mkdtemp(), "display_state.json"))
+        calls = []
+        watcher._set_execution_state = calls.append
+        watcher.hold_awake(True)
+        for _ in range(50):
+            if calls:
+                break
+            _time.sleep(0.1)
+        self.assertEqual(calls, [True])
+        watcher.hold_awake(False)
+        for _ in range(50):
+            if len(calls) >= 2:
+                break
+            _time.sleep(0.1)
+        self.assertEqual(calls, [True, False])
+        watcher.stop()
+
+    def test_display_on_releases_hold(self):
+        import struct
+        import tempfile
+        import overlay
+        watcher = overlay.DisplayPowerWatcher(
+            os.path.join(tempfile.mkdtemp(), "display_state.json"))
+        watcher._on = False
+        watcher._hold_requested.set()
+        watcher._on_setting(CONSOLE_DISPLAY_STATE_GUID_BYTES,
+                            struct.pack("<I", 1))
+        self.assertFalse(watcher._hold_requested.is_set())
 
 
 class TestSessionZeroGuards(unittest.TestCase):

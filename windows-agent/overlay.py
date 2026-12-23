@@ -69,6 +69,16 @@ class DisplayPowerWatcher:
         # Last known display state; displays are on when the overlay
         # starts in the user session.
         self._on = True
+        # Awake-hold (v0.3.2): on the real laptop, SC_MONITORPOWER
+        # off drops the whole machine into standby (power LED
+        # blinking, music stops) — Modern Standby treats display-off
+        # as sleep entry. Holding ES_SYSTEM_REQUIRED before turning
+        # displays off keeps the system awake with screens dark,
+        # which is the entire point of 熄屏听. The hold lives on its
+        # own thread because SetThreadExecutionState is per-thread:
+        # set and clear must happen on the same thread.
+        self._hold_requested = threading.Event()
+        self._hold_thread: threading.Thread | None = None
 
     # How often the report file is rewritten with the last known state
     # + idle time. Must stay well under the service's 10 s staleness
@@ -114,6 +124,58 @@ class DisplayPowerWatcher:
         except Exception:
             pass
         return None
+
+    # Safety cap: never hold the machine awake longer than this in
+    # one stretch (forgotten 熄屏听 overnight on battery).
+    HOLD_MAX_SECONDS = 4 * 3600
+
+    def hold_awake(self, hold: bool) -> None:
+        """Request/release the keep-system-awake hold. Call with True
+        BEFORE powering displays off, False when they come back."""
+        if hold:
+            self._hold_requested.set()
+            if self._hold_thread is None or not self._hold_thread.is_alive():
+                self._hold_thread = threading.Thread(
+                    target=self._hold_loop, daemon=True,
+                    name="awake-hold")
+                self._hold_thread.start()
+        else:
+            self._hold_requested.clear()
+
+    def _set_execution_state(self, hold: bool) -> None:
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            ES_CONTINUOUS = 0x80000000
+            ES_SYSTEM_REQUIRED = 0x00000001
+            flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if hold else 0)
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
+
+    def _hold_loop(self) -> None:
+        held_since = None
+        holding = False
+        while not self._stop.is_set():
+            want = self._hold_requested.is_set()
+            if want and held_since is not None and \
+                    time.monotonic() - held_since > self.HOLD_MAX_SECONDS:
+                want = False
+                self._hold_requested.clear()
+            if want and not holding:
+                self._set_execution_state(True)
+                holding = True
+                held_since = time.monotonic()
+            elif not want and holding:
+                self._set_execution_state(False)
+                holding = False
+                held_since = None
+            if not want and not holding:
+                return
+            time.sleep(0.5)
+        if holding:
+            self._set_execution_state(False)
 
     def _is_foreground_session(self) -> bool:
         """True if this overlay's session is the one on the physical
@@ -180,8 +242,10 @@ class DisplayPowerWatcher:
         was_on = self._on
         self._on = on
         self._write_report()
-        if on and not was_on and self._is_foreground_session():
-            self._nudge_cursor()
+        if on and not was_on:
+            self.hold_awake(False)
+            if self._is_foreground_session():
+                self._nudge_cursor()
 
     def _run(self) -> None:
         try:

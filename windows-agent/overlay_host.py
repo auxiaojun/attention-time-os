@@ -141,9 +141,14 @@ def main() -> int:
     # shared file the SYSTEM service polls (see display_state.py). If
     # it fails to start, the service falls back to "display ON"
     # (fail closed) — metering keeps counting, never free time.
-    start_display_power_watcher(default_display_state_path())
+    watcher = start_display_power_watcher(default_display_state_path())
 
     def on_screen_off():
+        # Hold the system awake BEFORE displays power off, or Modern
+        # Standby drops the whole machine to sleep and the music
+        # stops (2026-12-23). Released on display-on.
+        if watcher is not None:
+            watcher.hold_awake(True)
         api.screen_off_mode()
 
     def on_parent():
