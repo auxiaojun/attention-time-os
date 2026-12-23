@@ -482,7 +482,10 @@ class CountdownOverlay:
                 windows.append(win)
                 positions.append((x + mw - 300 - 16, y + mh - 84 - 48))
         for win, (px, py) in zip(windows, positions):
-            win.attributes("-topmost", True)
+            # NOT topmost (user 2026-12-23): the countdown sits below
+            # normal windows — opening Chrome covers it, closing
+            # Chrome reveals it again on the desktop.
+            win.attributes("-topmost", False)
             win.overrideredirect(True)  # no title bar / close button
             win.configure(bg="#1f2937")
             win.geometry(f"300x84+{px}+{py}")  # wide enough for 家长模式 text
