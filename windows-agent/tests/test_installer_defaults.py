@@ -69,5 +69,85 @@ class TestBakedInConnection(unittest.TestCase):
         self.assertIn("DEFAULT_DEVICE_TOKEN", src)
 
 
+@unittest.skipIf(setup_gui is None, "tkinter unavailable")
+class TestDirectoryAcls(unittest.TestCase):
+    """Regression guard for the v0.2.3 first-install failure
+    (2026-12-23): directory ACLs without (OI)(CI) inheritance flags
+    left the copied .exe files with empty DACLs — the installer could
+    not launch its own nssm.exe ([WinError 5]) and a retry could not
+    overwrite AttentionTimeAgent.exe ([Errno 13])."""
+
+    def test_install_dir_acls_inherit_to_files(self):
+        for spec in setup_gui.INSTALL_DIR_ACLS:
+            self.assertIn("(OI)(CI)", spec, spec)
+        # Overlay must run in Charlie's session; config must not be
+        # readable by Users (checked separately below).
+        self.assertIn("Users:(OI)(CI)(RX)", setup_gui.INSTALL_DIR_ACLS)
+        self.assertIn("SYSTEM:(OI)(CI)(F)", setup_gui.INSTALL_DIR_ACLS)
+        self.assertIn("Administrators:(OI)(CI)(F)",
+                      setup_gui.INSTALL_DIR_ACLS)
+
+    def test_state_dir_acls_inherit_to_files(self):
+        for spec in setup_gui.STATE_DIR_ACLS:
+            self.assertIn("(OI)(CI)", spec, spec)
+        self.assertIn("Users:(OI)(CI)(M)", setup_gui.STATE_DIR_ACLS)
+
+    def test_config_acls_never_include_users(self):
+        # config.json holds the device token + PIN hash.
+        for spec in setup_gui.CONFIG_ACLS:
+            self.assertNotIn("Users", spec, spec)
+        self.assertEqual(set(setup_gui.CONFIG_ACLS),
+                         {"SYSTEM:(F)", "Administrators:(F)"})
+
+    def test_dir_acls_applied_before_config_acls(self):
+        # Order matters: dir ACLs first (files inherit), then
+        # config.json ACL'd with /inheritance:r stripping the
+        # inherited Users:(RX) back off. Reversed, config.json would
+        # end up readable by Charlie.
+        import inspect
+        src = inspect.getsource(setup_gui.Installer.install)
+        self.assertLess(src.index("INSTALL_DIR_ACLS"),
+                        src.index("CONFIG_ACLS"))
+
+    def test_reinstall_prepares_existing_install(self):
+        # Reinstall over a broken/partial install must stop the
+        # service, kill the overlay and repair ACLs before copying,
+        # or locked/empty-DACL .exe files cannot be overwritten.
+        import inspect
+        src = inspect.getsource(setup_gui.Installer.install)
+        self.assertLess(src.index("_prepare_existing_install"),
+                        src.index("shutil.copy2"))
+        prep = inspect.getsource(
+            setup_gui.Installer._prepare_existing_install)
+        self.assertIn('"sc", "stop"', prep)
+        self.assertIn("AttentionTimeOverlay.exe", prep)
+        self.assertIn("Administrators:(OI)(CI)F", prep)
+
+
+@unittest.skipIf(setup_gui is None, "tkinter unavailable")
+class TestUsernameExistence(unittest.TestCase):
+    """A misspelled Charlie username passes the not-an-admin check but
+    never matches his session — he would silently never be metered."""
+
+    def test_user_exists_uses_net_user(self):
+        from unittest import mock
+        ok = mock.Mock(returncode=0)
+        bad = mock.Mock(returncode=2)
+        with mock.patch.object(setup_gui, "run", return_value=ok) as r:
+            self.assertTrue(setup_gui.user_exists("charl"))
+            r.assert_called_once_with(["net", "user", "charl"])
+        with mock.patch.object(setup_gui, "run", return_value=bad):
+            self.assertFalse(setup_gui.user_exists("charlie-typo"))
+        self.assertFalse(setup_gui.user_exists("  "))
+
+    def test_install_refuses_unknown_username(self):
+        import inspect
+        src = inspect.getsource(setup_gui.Installer.install)
+        self.assertIn("user_exists", src)
+        # The check must run before any file is copied.
+        self.assertLess(src.index("user_exists"),
+                        src.index("shutil.copy2"))
+
+
 if __name__ == "__main__":
     unittest.main()

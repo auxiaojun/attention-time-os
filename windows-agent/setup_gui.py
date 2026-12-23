@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.3). The installer window title shows it, and the
+(this build: 0.2.4). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.3):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.4):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -84,6 +84,21 @@ DEFAULT_INSTALL_DIR = r"C:\Program Files\AttentionTimeOS"
 SERVICE_NAME = "AttentionTimeOS"
 OVERLAY_TASK = "AttentionTimeOS-Overlay"
 NSSM_URL_FALLBACK = "https://nssm.cc/release/nssm-2.24.zip"
+
+# Directory ACLs MUST carry (OI)(CI) inheritance flags. Without them the
+# ACEs apply to the directory object only, the copied .exe files lose
+# their inherited ACEs and end up with an EMPTY DACL — nobody can read,
+# execute or overwrite them, so the installer cannot even launch its
+# own nssm.exe (v0.2.3 first real install, 2026-12-23: "Installing the
+# service ... [WinError 5]", and the retry could not overwrite
+# AttentionTimeAgent.exe either). config.json is the one file that must
+# NOT inherit Users:(RX) — it is ACL'd separately, after the directory,
+# with /inheritance:r stripping the inherited ACEs back off.
+INSTALL_DIR_ACLS = ("SYSTEM:(OI)(CI)(F)", "Administrators:(OI)(CI)(F)",
+                    "Users:(OI)(CI)(RX)")
+STATE_DIR_ACLS = ("SYSTEM:(OI)(CI)(F)", "Administrators:(OI)(CI)(F)",
+                  "Users:(OI)(CI)(M)")
+CONFIG_ACLS = ("SYSTEM:(F)", "Administrators:(F)")
 
 
 def base_dir() -> str:
@@ -153,6 +168,18 @@ def user_is_admin(username: str) -> bool:
     return False
 
 
+def user_exists(username: str) -> bool:
+    """True if a local user account with this exact name exists.
+
+    The metering matches the foreground session's username against the
+    name entered here, so a typo silently means "Charlie is never
+    metered" — refuse to install instead of failing silently."""
+    if not username.strip():
+        return False
+    r = run(["net", "user", username.strip()])
+    return r.returncode == 0
+
+
 def service_exists() -> bool:
     r = run(["sc", "query", SERVICE_NAME])
     return r.returncode == 0
@@ -174,6 +201,30 @@ class Installer:
         if r.returncode != 0:
             raise RuntimeError(f"icacls failed on {path}: {r.stderr.strip()}")
 
+    def _prepare_existing_install(self) -> None:
+        """Make a reinstall over a previous (possibly broken) install
+        able to overwrite the .exe files. Best effort throughout:
+        - stop the running service / kill the overlay, or the running
+          .exe files are locked and the copy fails;
+        - reset ACLs recursively: the v0.2.3 installer left the .exe
+          files with empty DACLs (directory ACLs without (OI)(CI)), so
+          even an elevated installer cannot overwrite them until an
+          Administrators grant is put back. The files are owned by the
+          installing admin, who implicitly holds WRITE_DAC, so icacls
+          can repair them."""
+        if service_exists():
+            run(["sc", "stop", SERVICE_NAME])
+            import time
+            for _ in range(20):
+                if not service_running():
+                    break
+                time.sleep(0.5)
+        run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
+        run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
+        if os.path.isdir(self.dir):
+            run(["icacls", self.dir, "/grant:r",
+                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
+
     # -- install ------------------------------------------------------
     def install(self, charlie: str, parent: str, worker_url: str,
                 device_token: str, pin: str, device_id: str) -> None:
@@ -185,6 +236,16 @@ class Installer:
                 "Users and Groups) and re-run this installer. A standard-user "
                 "Charlie cannot stop the service; an admin Charlie can.")
         self.log(f"OK: {charlie} is not an administrator.")
+        # A misspelled username passes the admin check above (it only
+        # reads the Administrators group) but then never matches
+        # Charlie's session, so he would never be metered. Refuse.
+        for who, name in (("Charlie", charlie), ("parent admin", parent)):
+            if not user_exists(name):
+                raise RuntimeError(
+                    f"STOP: no local Windows user named '{name.strip()}' "
+                    f"({who}). Log in as that user, run `echo %USERNAME%` "
+                    "in cmd, and enter exactly what it prints.")
+        self.log("OK: both usernames exist on this PC.")
 
         agent_src = bundled("AttentionTimeAgent.exe")
         overlay_src = bundled("AttentionTimeOverlay.exe")
@@ -202,6 +263,7 @@ class Installer:
 
         self.log(f"Copying files to {self.dir} ...")
         os.makedirs(self.dir, exist_ok=True)
+        self._prepare_existing_install()
         agent_exe = os.path.join(self.dir, "AttentionTimeAgent.exe")
         overlay_exe = os.path.join(self.dir, "AttentionTimeOverlay.exe")
         shutil.copy2(agent_src, agent_exe)
@@ -210,6 +272,14 @@ class Installer:
         if nssm_src:
             nssm_exe = os.path.join(self.dir, "nssm.exe")
             shutil.copy2(nssm_src, nssm_exe)
+
+        # Install dir ACLs FIRST, with (OI)(CI) so the .exe files
+        # inherit them (SYSTEM + Admins full, Users read+execute for
+        # the overlay). config.json is ACL'd after, with
+        # /inheritance:r stripping the inherited Users:(RX) back off —
+        # it holds the device token and PIN hash.
+        for spec in INSTALL_DIR_ACLS:
+            self._icacls(self.dir, spec)
 
         self.log("Writing config.json (SYSTEM + Administrators only) ...")
         salt = secrets.token_bytes(16)
@@ -225,11 +295,8 @@ class Installer:
         cfg_path = os.path.join(self.dir, "config.json")
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
-        self._icacls(cfg_path, "SYSTEM:(F)")
-        self._icacls(cfg_path, "Administrators:(F)")
-        # Install dir: SYSTEM + Admins full, Users read+execute (for overlay).
-        for spec in ("SYSTEM:(F)", "Administrators:(F)", "Users:(RX)"):
-            self._icacls(self.dir, spec)
+        for spec in CONFIG_ACLS:
+            self._icacls(cfg_path, spec)
 
         # Shared display-state dir: the user-session overlay must be able
         # to WRITE display_state.json here (the service polls it — see
@@ -238,7 +305,7 @@ class Installer:
         self.log("Creating shared display-state dir ...")
         state_dir = display_state_dir()
         os.makedirs(state_dir, exist_ok=True)
-        for spec in ("SYSTEM:(F)", "Administrators:(F)", "Users:(M)"):
+        for spec in STATE_DIR_ACLS:
             self._icacls(state_dir, spec)
 
         self.log("Installing the service ...")
@@ -321,6 +388,12 @@ class Installer:
 
     # -- uninstall ----------------------------------------------------
     def uninstall(self, delete_data: bool) -> None:
+        # A v0.2.3 partial install left the .exe files with empty
+        # DACLs; put an Administrators grant back first or nssm.exe
+        # cannot even launch and the files cannot be deleted.
+        if os.path.isdir(self.dir):
+            run(["icacls", self.dir, "/grant:r",
+                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
         self.log("Stopping the service ...")
         nssm_exe = os.path.join(self.dir, "nssm.exe")
         if os.path.isfile(nssm_exe):
@@ -534,7 +607,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2, still current in 0.2.3): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.2.4): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

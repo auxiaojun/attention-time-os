@@ -83,8 +83,13 @@ $config = @{
     pin_salt_hex = $saltHex; pin_hash_hex = $hashHex
 } | ConvertTo-Json
 $config | Out-File -FilePath "$InstallDir\config.json" -Encoding utf8
+# Directory ACLs MUST carry (OI)(CI) inheritance flags, or the copied
+# program files lose their inherited ACEs and end up with empty DACLs
+# (nobody can execute/overwrite them — v0.2.3 first-install failure,
+# 2026-12-23). Directory first, then config.json with /inheritance:r
+# stripping the inherited Users:(RX) back off (it holds the token).
+icacls "$InstallDir" /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" "Administrators:(OI)(CI)(F)" "Users:(OI)(CI)(RX)" | Out-Null
 icacls "$InstallDir\config.json" /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
-icacls "$InstallDir" /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" | Out-Null
 Write-Host "OK: config.json written (SYSTEM + Administrators only)." -ForegroundColor Green
 
 # --- 5. Service via NSSM, else Scheduled Task as SYSTEM ---
@@ -133,7 +138,7 @@ if ($InstalledAsService) {
 # this dir only — the install dir stays read-only for Users.
 $DisplayStateDir = Join-Path $env:ProgramData "AttentionTimeOS"
 New-Item -ItemType Directory -Force -Path $DisplayStateDir | Out-Null
-icacls $DisplayStateDir /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(M)" | Out-Null
+icacls $DisplayStateDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" "Administrators:(OI)(CI)(F)" "Users:(OI)(CI)(M)" | Out-Null
 Write-Host "OK: shared display-state dir $DisplayStateDir (Users:Modify)." -ForegroundColor Green
 
 # --- 6. Overlay task (runs in each logged-on user session) ---
