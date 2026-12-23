@@ -16,9 +16,13 @@ Results recorded at build time (re-run to confirm on your machine):
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
-  `test_installer_defaults.py`: **154 tests, all
-  passing** (was 147). New coverage in this build (v0.2.4, installer
-  ACL fix after the first real install failed 2026-12-23):
+  `test_installer_defaults.py`: **161 tests, all
+  passing** (was 154). New coverage in this build (v0.2.5, session-0
+  fix after the installed countdown never moved 2026-12-23):
+  - Console user / lock state / lock action go through WTS, idle
+    comes from the overlay report, and the display watcher refreshes
+    its report periodically (source guards + idle-report logic).
+  - Previous build (v0.2.4, installer ACL fix):
   - Directory ACLs carry (OI)(CI) inheritance flags, config.json ACLs
     never include Users, dir ACLs are applied before config ACLs,
     reinstall prepares the existing install (stop service, kill
@@ -91,8 +95,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.2.4"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.2.4`
+  - Version: `APP_VERSION = "0.2.5"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.2.5`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -180,6 +184,12 @@ for the metering checks. Check each box only after seeing it happen.
       "Installing the service", no [Errno 13] overwriting the .exe
       files, no manual cleanup of the install folder needed first.
       A misspelled Charlie username is refused with a clear message.
+- [ ] Countdown actually moves in Charlie's session (v0.2.5 fix):
+      log in as Charlie with a screen on, remaining decreases once a
+      second; switching to the parent account freezes it; switching
+      back resumes. Server settings must hold the REAL usernames
+      (charl / xiaoj) — placeholders override the installer values on
+      every heartbeat and silently disable metering.
 
 ### C. Lock / re-lock / parent mode
 - [ ] At 0 (use a test day: set today's limit to 1 min via the panel, or
@@ -264,10 +274,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.2.4".
-- [ ] The countdown overlay shows "v0.2.4" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.2.4".
-- [ ] The parent panel's device table shows "笔记本版本 v0.2.4" for the
+- [ ] The installer window title shows "Attention Time OS v0.2.5".
+- [ ] The countdown overlay shows "v0.2.5" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.2.5".
+- [ ] The parent panel's device table shows "笔记本版本 v0.2.5" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -337,5 +347,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.2.4
+  verified by reading only; confirm the installer title shows v0.2.5
   on the real laptop (checklist F6).

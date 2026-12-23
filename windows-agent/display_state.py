@@ -14,8 +14,14 @@ HOW IT WORKS NOW:
 - The overlay (user session, owns a window) runs DisplayPowerWatcher
   (see overlay.py): it registers WM_POWERBROADCAST /
   RegisterPowerSettingNotification for GUID_CONSOLE_DISPLAY_STATE
-  (0 = all displays off, 1 = on, 2 = dimmed) and writes the state to
-  a small JSON file on every change.
+  (0 = all displays off, 1 = on, 2 = dimmed), writes the state to a
+  small JSON file on every change, AND refreshes the file every 2 s
+  with the last known state plus the user session's idle time. The
+  refresh matters: without it the report goes stale 10 s after the
+  screens turn off and metering would resume (v0.2.5 fix — the
+  watcher originally wrote only on change). The idle field exists
+  because the SYSTEM service cannot measure console-session idle
+  itself; the parent-mode idle timeout reads it from here.
 - The service polls that file once a tick (1 s) and treats it as the
   display state. Stale (>10 s), missing, corrupt or malformed reports
   are treated as display ON — fail closed, keep counting. Killing the
@@ -138,9 +144,14 @@ def display_state_dir() -> str:
     return os.path.dirname(default_display_state_path())
 
 
-def write_display_state(path: str, on: bool, now_mono_ms: int) -> None:
+def write_display_state(path: str, on: bool, now_mono_ms: int,
+                        idle_ms: int | None = None) -> None:
     """Atomically write {"on": bool, "monotonic_ms": int} to ``path``.
 
+    ``idle_ms`` (ms since last keyboard/mouse input IN THE USER
+    SESSION) rides along when given: the SYSTEM service cannot measure
+    console-session idle itself (GetLastInputInfo is per-session), so
+    the overlay reports it for the parent-mode idle timeout.
     Creates the parent directory if needed (best effort: the installer
     normally creates it with the right ACLs). Raises OSError on failure;
     callers that must not crash (the watcher) catch it and fall back.
@@ -148,8 +159,10 @@ def write_display_state(path: str, on: bool, now_mono_ms: int) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    payload = json.dumps({"on": bool(on), "monotonic_ms": int(now_mono_ms)},
-                         sort_keys=True).encode()
+    data = {"on": bool(on), "monotonic_ms": int(now_mono_ms)}
+    if idle_ms is not None:
+        data["idle_ms"] = max(0, int(idle_ms))
+    payload = json.dumps(data, sort_keys=True).encode()
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         f.write(payload)
@@ -172,6 +185,12 @@ def load_display_report(path: str) -> dict | None:
     if (isinstance(data.get("monotonic_ms"), bool)
             or not isinstance(data.get("monotonic_ms"), int)):
         return None
+    # idle_ms is optional (older overlays do not send it); a malformed
+    # one is dropped, not fatal to the display decision.
+    if "idle_ms" in data and (isinstance(data["idle_ms"], bool)
+                              or not isinstance(data["idle_ms"], int)
+                              or data["idle_ms"] < 0):
+        del data["idle_ms"]
     return data
 
 
@@ -197,3 +216,19 @@ def read_display_on(path: str, now_mono_ms: int,
     """One-call helper for the service: True unless a fresh report says off."""
     return display_on_from_report(load_display_report(path), now_mono_ms,
                                   max_age_ms)
+
+
+def idle_ms_from_report(report: dict | None, now_mono_ms: int,
+                        max_age_ms: int = DISPLAY_STATE_STALE_MS) -> int | None:
+    """Console-session idle ms from a fresh report, else None.
+
+    The reported idle keeps growing after the report was written, so
+    the report's age is added. None (no report / stale / no idle_ms)
+    means "unknown" — the caller must fail safe (parent mode times
+    out), never assume the user is active."""
+    if report is None or "idle_ms" not in report:
+        return None
+    age = now_mono_ms - report["monotonic_ms"]
+    if age < 0 or age > max_age_ms:
+        return None
+    return report["idle_ms"] + age

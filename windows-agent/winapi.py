@@ -24,7 +24,8 @@ from __future__ import annotations
 import os
 
 from display_state import (default_display_state_path,
-                           display_on_from_report, load_display_report,
+                           display_on_from_report, idle_ms_from_report,
+                           load_display_report,
                            monotonic_ms as _monotonic_ms)
 
 # GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
@@ -198,56 +199,136 @@ class WinApi:
             pass
 
     # -- workstation lock / user --
+    # SESSION-0 RULE (v0.2.5, first real install): the agent runs as a
+    # SYSTEM service in session 0. Anything that asks about "this
+    # session" — the getpass module (the process owner: SYSTEM),
+    # OpenInputDesktop, LockWorkStation, GetLastInputInfo — answers
+    # for session 0, never for the person at the console. v0.2.4
+    # shipped exactly that: active_username() always returned
+    # "SYSTEM", so Charlie was never recognised and the countdown
+    # never moved. Everything below therefore goes through WTS
+    # (console-session queries) or the overlay's report file.
+    _WTS_USER_NAME = 5          # WTS_INFO_CLASS.WTSUserName
+    _WTS_SESSION_INFO_EX = 25   # WTS_INFO_CLASS.WTSSessionInfoEx
+    _WTS_SESSIONSTATE_LOCK = 0
+    _WTS_SESSIONSTATE_UNLOCK = 1
+
+    def _console_session_id(self) -> int | None:
+        try:
+            sid = self._ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
+            if sid == 0xFFFFFFFF:
+                return None
+            return int(sid)
+        except Exception:
+            return None
+
+    def _wts_query(self, session_id: int, info_class: int):
+        """(buffer, byte_count) from WTSQuerySessionInformationW, or
+        None. Caller MUST free the buffer with WTSFreeMemory."""
+        import ctypes
+        buf = ctypes.c_void_p()
+        nbytes = ctypes.c_ulong(0)
+        ok = self._ctypes.windll.wtsapi32.WTSQuerySessionInformationW(
+            None, session_id, info_class,
+            ctypes.byref(buf), ctypes.byref(nbytes))
+        if not ok or not buf.value:
+            return None
+        return buf, int(nbytes.value)
+
+    def active_username(self) -> str:
+        """Username logged on at the console ("" if nobody is).
+
+        WTS, not getpass: the service process runs as SYSTEM, so the
+        process owner is never Charlie."""
+        if not self._is_windows:
+            return os.environ.get("USERNAME") or os.environ.get("USER") or ""
+        sid = self._console_session_id()
+        if sid is None:
+            return ""
+        try:
+            got = self._wts_query(sid, self._WTS_USER_NAME)
+            if got is None:
+                return ""
+            buf, _ = got
+            try:
+                import ctypes
+                return ctypes.wstring_at(buf.value) or ""
+            finally:
+                self._ctypes.windll.wtsapi32.WTSFreeMemory(buf)
+        except Exception:
+            return ""
+
     def is_workstation_locked(self) -> bool:
+        """True if the console session is locked or nobody is logged on.
+
+        WTSSessionInfoEx SessionFlags: 0 = lock, 1 = unlock,
+        0xFFFFFFFF = unknown. Unknown/failure returns False so metering
+        is not silently paused; the display-state report still gates
+        counting. Nobody logged on returns True (nothing to meter)."""
         if not self._is_windows:
             return False
-        try:
-            # OpenInputDesktop returns NULL when the logon desktop is not the
-            # input desktop (i.e. workstation is locked / UAC / screensaver).
-            user32 = self._ctypes.windll.user32
-            hdesk = user32.OpenInputDesktop(0, False, 0x0100)  # GENERIC_READ
-            if hdesk:
-                user32.CloseDesktop(hdesk)
-                return False
+        if not self.active_username():
             return True
+        sid = self._console_session_id()
+        if sid is None:
+            return True
+        try:
+            got = self._wts_query(sid, self._WTS_SESSION_INFO_EX)
+            if got is None:
+                return False
+            buf, nbytes = got
+            try:
+                # WTSINFOEXW: DWORD Level; then WTSINFOEX_LEVEL1_W
+                # { ULONG SessionId; WTS_CONNECTSTATE_CLASS
+                #   SessionState; LONG SessionFlags; } — flags at +12.
+                if nbytes < 16:
+                    return False
+                import ctypes
+                flags = ctypes.c_long.from_address(buf.value + 12).value
+                return flags == self._WTS_SESSIONSTATE_LOCK
+            finally:
+                self._ctypes.windll.wtsapi32.WTSFreeMemory(buf)
         except Exception:
             return False
 
     def lock_workstation(self) -> bool:
+        """Lock the console session (disconnect it to the logon screen).
+
+        The Win32 lock call from session 0 does not lock the console
+        user's session; WTSDisconnectSession does. The session and
+        its programs are preserved; logging back in reconnects to
+        the same desktop, where the overlay lock screen is waiting.
+        Callers gate on Charlie being the console user."""
         if not self._is_windows:
             return False
+        sid = self._console_session_id()
+        if sid is None:
+            return False
         try:
-            return bool(self._ctypes.windll.user32.LockWorkStation())
+            return bool(self._ctypes.windll.wtsapi32.WTSDisconnectSession(
+                None, sid, False))
         except Exception:
             return False
 
-    def active_username(self) -> str:
-        """Username of the foreground (console) session user."""
-        if self._is_windows:
-            try:
-                import getpass
-                return getpass.getuser()
-            except Exception:
-                pass
-        return os.environ.get("USERNAME") or os.environ.get("USER") or ""
-
     def last_input_idle_ms(self) -> int:
-        """ms since last keyboard/mouse input (for parent-mode idle timeout)."""
+        """ms since last keyboard/mouse input at the console.
+
+        Measured by the overlay in the user session and read from its
+        report file (GetLastInputInfo here would measure session 0,
+        which never receives input). Unknown/stale returns a huge
+        value so parent mode times out — fail safe, never assume
+        activity."""
         if not self._is_windows:
             return 0
         try:
-            import ctypes
-
-            class LASTINPUTINFO(ctypes.Structure):
-                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
-            if self._ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-                tick = self._ctypes.windll.kernel32.GetTickCount()
-                return (tick - info.dwTime) & 0xFFFFFFFF
+            idle = idle_ms_from_report(
+                load_display_report(self._display_state_path),
+                self.monotonic_ms())
+            if idle is not None:
+                return idle
         except Exception:
             pass
-        return 0
+        return 10 ** 9
 
 
 class FakeWinApi(WinApi):

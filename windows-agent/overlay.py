@@ -62,27 +62,68 @@ class DisplayPowerWatcher:
         self.report_path = report_path
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._refresh_thread: threading.Thread | None = None
         self._wndproc = None  # WINFUNCTYPE callback; must stay referenced
         self._hwnd = None
+        # Last known display state; displays are on when the overlay
+        # starts in the user session.
+        self._on = True
+
+    # How often the report file is rewritten with the last known state
+    # + idle time. Must stay well under the service's 10 s staleness
+    # limit, or a screen-off report expires and metering resumes.
+    REFRESH_SECONDS = 2.0
 
     def start(self) -> bool:
         """Start the watcher thread. Returns False off Windows."""
         if os.name != "nt":
             return False
-        # Displays are on when the user session starts the overlay; write
-        # an initial fresh "on" report so the service has a signal even
-        # before the first power notification arrives.
-        try:
-            write_display_state(self.report_path, True, monotonic_ms())
-        except Exception:
-            pass
+        # Write an initial fresh "on" report so the service has a
+        # signal even before the first power notification arrives.
+        self._write_report()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="display-power-watcher")
         self._thread.start()
+        self._refresh_thread = threading.Thread(
+            target=self._refresh_loop, daemon=True,
+            name="display-state-refresh")
+        self._refresh_thread.start()
         return True
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _idle_ms(self) -> int | None:
+        """ms since last keyboard/mouse input in THIS (user) session.
+        GetLastInputInfo is per-session, which is exactly why the
+        overlay measures it and the service reads the report."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint),
+                            ("dwTime", ctypes.c_uint)]
+
+            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+            if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                tick = ctypes.windll.kernel32.GetTickCount()
+                return (tick - info.dwTime) & 0xFFFFFFFF
+        except Exception:
+            pass
+        return None
+
+    def _write_report(self) -> None:
+        try:
+            write_display_state(self.report_path, self._on,
+                                monotonic_ms(), idle_ms=self._idle_ms())
+        except Exception:
+            pass  # file write failing must never kill a watcher thread
+
+    def _refresh_loop(self) -> None:
+        while not self._stop.wait(self.REFRESH_SECONDS):
+            self._write_report()
 
     def _on_setting(self, guid_bytes: bytes, data: bytes) -> None:
         """Handle one POWERBROADCAST_SETTING payload (also unit-testable
@@ -90,10 +131,8 @@ class DisplayPowerWatcher:
         on = parse_console_display_state(guid_bytes, data)
         if on is None:
             return
-        try:
-            write_display_state(self.report_path, on, monotonic_ms())
-        except Exception:
-            pass  # file write failing must never kill the watcher thread
+        self._on = on
+        self._write_report()
 
     def _run(self) -> None:
         try:

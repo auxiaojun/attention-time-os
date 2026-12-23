@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            DISPLAY_STATE_STALE_MS,
                            display_on_from_report, guid_string_to_bytes,
+                           idle_ms_from_report,
                            load_display_report, parse_console_display_state,
                            read_display_on, write_display_state)
 from version import APP_VERSION
@@ -187,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.2.4")
+        self.assertEqual(APP_VERSION, "0.2.5")
         self.assertIsNotNone(ov.version_label)
 
     def test_lock_screen_shows_version_and_lockout_ui(self):
@@ -217,7 +218,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.2.4" in t for t in texts))
+            self.assertTrue(any("v0.2.5" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -250,6 +251,87 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
         before = load_display_report(watcher.report_path)
         watcher._on_setting(bytes([0] * 16), struct.pack("<I", 0))
         self.assertEqual(load_display_report(watcher.report_path), before)
+
+
+class TestIdleReport(unittest.TestCase):
+    """v0.2.5: the overlay reports user-session idle in the display
+    report; the SYSTEM service cannot measure console idle itself."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "display_state.json")
+
+    def test_idle_roundtrip_and_age_added(self):
+        write_display_state(self.path, True, 100_000, idle_ms=5_000)
+        report = load_display_report(self.path)
+        self.assertEqual(report["idle_ms"], 5_000)
+        # Fresh: idle at write time + age since the report.
+        self.assertEqual(idle_ms_from_report(report, 103_000), 8_000)
+
+    def test_stale_or_missing_idle_is_unknown(self):
+        write_display_state(self.path, False, 100_000, idle_ms=5_000)
+        report = load_display_report(self.path)
+        stale = 100_000 + DISPLAY_STATE_STALE_MS + 1
+        self.assertIsNone(idle_ms_from_report(report, stale))
+        self.assertIsNone(idle_ms_from_report(report, 99_000))  # age < 0
+        self.assertIsNone(idle_ms_from_report(None, 100_000))
+        # Old-format report without idle_ms still loads; idle unknown.
+        write_display_state(self.path, True, 100_000)
+        report = load_display_report(self.path)
+        self.assertNotIn("idle_ms", report)
+        self.assertIsNone(idle_ms_from_report(report, 100_000))
+
+    def test_malformed_idle_dropped_not_fatal(self):
+        import json
+        with open(self.path, "w") as f:
+            json.dump({"on": False, "monotonic_ms": 100_000,
+                       "idle_ms": "soon"}, f)
+        report = load_display_report(self.path)
+        self.assertIsNotNone(report)
+        self.assertIs(report["on"], False)
+        self.assertNotIn("idle_ms", report)
+
+
+class TestSessionZeroGuards(unittest.TestCase):
+    """v0.2.5 regression guard: the agent is a SYSTEM service in
+    session 0. v0.2.5 asked session 0 who was logged on
+    (getpass.getuser() -> "SYSTEM"), whether the workstation was
+    locked (OpenInputDesktop), locked it with LockWorkStation, and
+    measured idle with GetLastInputInfo — all session-0 answers, so
+    Charlie was never recognised and the countdown never moved.
+    These must stay WTS / overlay-report based."""
+
+    def _winapi_src(self):
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "winapi.py"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_active_username_uses_wts_not_getpass(self):
+        src = self._winapi_src()
+        self.assertIn("WTSQuerySessionInformationW", src)
+        self.assertIn("WTSGetActiveConsoleSessionId", src)
+        self.assertNotIn("getpass.getuser", src)
+
+    def test_lock_uses_wts_disconnect_not_lockworkstation(self):
+        src = self._winapi_src()
+        self.assertIn("WTSDisconnectSession", src)
+        self.assertNotIn("user32.LockWorkStation", src)
+        self.assertNotIn("user32.OpenInputDesktop", src)
+
+    def test_idle_comes_from_overlay_report(self):
+        src = self._winapi_src()
+        self.assertIn("idle_ms_from_report", src)
+        self.assertNotIn("user32.GetLastInputInfo", src)
+
+    def test_watcher_refreshes_report_periodically(self):
+        # Writing only on change let the report go stale 10 s after
+        # the screens turned off, resuming metering mid-熄屏听.
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "overlay.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("_refresh_loop", src)
+        self.assertIn("REFRESH_SECONDS", src)
 
 
 if __name__ == "__main__":
