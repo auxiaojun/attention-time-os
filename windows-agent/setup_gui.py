@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.5). The installer window title shows it, and the
+(this build: 0.2.6). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.5):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.6):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -203,15 +203,24 @@ class Installer:
 
     def _prepare_existing_install(self) -> None:
         """Make a reinstall over a previous (possibly broken) install
-        able to overwrite the .exe files. Best effort throughout:
-        - stop the running service / kill the overlay, or the running
-          .exe files are locked and the copy fails;
+        able to overwrite the .exe files and register cleanly.
+        Best effort throughout:
+        - stop AND REMOVE the existing service and delete both
+          scheduled tasks: `nssm install` fails when the service
+          already exists, which silently dropped v0.2.5 onto the
+          Scheduled-Task fallback and left a stopped auto-start
+          service next to a startup task (two agents at next boot);
+        - kill the overlay/agent, or the running .exe files are
+          locked and the copy fails;
         - reset ACLs recursively: the v0.2.3 installer left the .exe
           files with empty DACLs (directory ACLs without (OI)(CI)), so
           even an elevated installer cannot overwrite them until an
           Administrators grant is put back. The files are owned by the
           installing admin, who implicitly holds WRITE_DAC, so icacls
           can repair them."""
+        if os.path.isdir(self.dir):
+            run(["icacls", self.dir, "/grant:r",
+                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
         if service_exists():
             run(["sc", "stop", SERVICE_NAME])
             import time
@@ -219,11 +228,15 @@ class Installer:
                 if not service_running():
                     break
                 time.sleep(0.5)
+            run(["sc", "delete", SERVICE_NAME])
+            for _ in range(20):
+                if not service_exists():
+                    break
+                time.sleep(0.5)
+        run(["schtasks", "/delete", "/tn", SERVICE_NAME, "/f"])
+        run(["schtasks", "/delete", "/tn", OVERLAY_TASK, "/f"])
         run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
         run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
-        if os.path.isdir(self.dir):
-            run(["icacls", self.dir, "/grant:r",
-                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
 
     # -- install ------------------------------------------------------
     def install(self, charlie: str, parent: str, worker_url: str,
@@ -312,6 +325,13 @@ class Installer:
         installed_as_service = False
         if nssm_exe:
             r = run([nssm_exe, "install", SERVICE_NAME, agent_exe, "--no-ui"])
+            if r.returncode != 0:
+                # Never fall back silently: the parent (and the log
+                # they photograph) must show why the service path
+                # failed. v0.2.5 hid exactly this.
+                detail = (r.stderr or r.stdout or "").strip()
+                self.log(f"WARNING: nssm install failed ({detail}); "
+                         "falling back to a Scheduled Task.")
             if r.returncode == 0:
                 run([nssm_exe, "set", SERVICE_NAME, "AppDirectory", self.dir])
                 run([nssm_exe, "set", SERVICE_NAME, "Start", "SERVICE_AUTO_START"])
@@ -374,16 +394,27 @@ class Installer:
         else:
             self.log("OK: overlay task created (runs at logon in the user session).")
 
+        # Verify the NEW agent is actually running by its status file
+        # (written every tick, carries agent_version). Do NOT parse
+        # schtasks/sc text output for "Running": on a Chinese Windows
+        # it says 正在运行, which made v0.2.5 report failure while
+        # the agent was in fact running.
         import time
-        time.sleep(3)
-        if not service_running():
-            # Service may be a Scheduled Task instead — check the task state.
-            r = run(["schtasks", "/query", "/tn", SERVICE_NAME])
-            if r.returncode != 0 or "Running" not in r.stdout:
+        from display_state import monotonic_ms as _mono_ms
+        from service_status import default_status_path, load_service_status
+        deadline = time.time() + 20
+        while True:
+            st = load_service_status(default_status_path())
+            if (st is not None and st["agent_version"] == VERSION
+                    and 0 <= _mono_ms() - st["monotonic_ms"] <= 5_000):
+                break
+            if time.time() >= deadline:
                 raise RuntimeError(
-                    "The agent does not appear to be running. Check the log "
-                    "above; the service/task may have failed to start "
-                    "(e.g. bad Worker URL or missing config).")
+                    "The agent does not appear to be running (no fresh "
+                    f"status.json from v{VERSION} within 20 s). Check "
+                    "the log above; the service/task may have failed "
+                    "to start (e.g. bad Worker URL or missing config).")
+            time.sleep(1)
         self.log("OK: agent is running as SYSTEM.")
 
     # -- uninstall ----------------------------------------------------
@@ -607,7 +638,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2, still current in 0.2.5): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.2.6): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

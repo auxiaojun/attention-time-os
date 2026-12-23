@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.2.5")
+        self.assertEqual(APP_VERSION, "0.2.6")
         self.assertIsNotNone(ov.version_label)
 
     def test_lock_screen_shows_version_and_lockout_ui(self):
@@ -218,7 +218,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.2.5" in t for t in texts))
+            self.assertTrue(any("v0.2.6" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -254,7 +254,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.2.5: the overlay reports user-session idle in the display
+    """v0.2.6: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -294,8 +294,8 @@ class TestIdleReport(unittest.TestCase):
 
 
 class TestSessionZeroGuards(unittest.TestCase):
-    """v0.2.5 regression guard: the agent is a SYSTEM service in
-    session 0. v0.2.5 asked session 0 who was logged on
+    """v0.2.6 regression guard: the agent is a SYSTEM service in
+    session 0. v0.2.6 asked session 0 who was logged on
     (getpass.getuser() -> "SYSTEM"), whether the workstation was
     locked (OpenInputDesktop), locked it with LockWorkStation, and
     measured idle with GetLastInputInfo — all session-0 answers, so

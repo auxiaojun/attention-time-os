@@ -120,8 +120,26 @@ class TestDirectoryAcls(unittest.TestCase):
         prep = inspect.getsource(
             setup_gui.Installer._prepare_existing_install)
         self.assertIn('"sc", "stop"', prep)
+        # The existing service must be REMOVED, not just stopped:
+        # `nssm install` fails when it already exists (v0.2.5 fell
+        # back to a Scheduled Task and left both behind).
+        self.assertIn('"sc", "delete"', prep)
+        self.assertIn('"/delete", "/tn", SERVICE_NAME', prep)
         self.assertIn("AttentionTimeOverlay.exe", prep)
         self.assertIn("Administrators:(OI)(CI)F", prep)
+
+    def test_running_check_is_locale_proof(self):
+        # v0.2.5 verified the agent by searching schtasks output for
+        # "Running" — on a Chinese Windows it says 正在运行, so a
+        # running agent was reported as failed. Verification must use
+        # the agent's own status file (fresh + matching version).
+        import inspect
+        src = inspect.getsource(setup_gui.Installer.install)
+        self.assertIn("load_service_status", src)
+        self.assertIn('st["agent_version"] == VERSION', src)
+        self.assertNotIn('"Running" not in', src)
+        # nssm install failure must be logged, never silent.
+        self.assertIn("nssm install failed", src)
 
 
 @unittest.skipIf(setup_gui is None, "tkinter unavailable")
