@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.2.6). The installer window title shows it, and the
+(this build: 0.2.7). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.6):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.2.7):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -80,7 +80,12 @@ DEFAULT_DEVICE_TOKEN = "OA_2Sb9NtyJJ621o1OH5hVoktY9qCCtcmp8nRpTbxwY"
 DEFAULT_DEVICE_ID = "win-charlie-laptop"
 
 VERSION = APP_VERSION
-DEFAULT_INSTALL_DIR = r"C:\Program Files\AttentionTimeOS"
+# Pre-filled for this family's laptop (parent request 2026-12-23:
+# everything except the PIN). All fields stay editable; the PIN is
+# never pre-filled or stored in the installer.
+DEFAULT_CHARLIE_USERNAME = "charl"
+DEFAULT_PARENT_USERNAME = "xiaoj"
+DEFAULT_INSTALL_DIR = r"d:\Program Files\AttentionTimeOS"
 SERVICE_NAME = "AttentionTimeOS"
 OVERLAY_TASK = "AttentionTimeOS-Overlay"
 NSSM_URL_FALLBACK = "https://nssm.cc/release/nssm-2.24.zip"
@@ -235,8 +240,70 @@ class Installer:
                 time.sleep(0.5)
         run(["schtasks", "/delete", "/tn", SERVICE_NAME, "/f"])
         run(["schtasks", "/delete", "/tn", OVERLAY_TASK, "/f"])
-        run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
-        run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
+        self._kill_and_wait()
+        # Leftovers from a previous rename-aside copy (see
+        # _copy_with_retry); deletable once their processes are gone.
+        if os.path.isdir(self.dir):
+            for name in os.listdir(self.dir):
+                if name.endswith(".old"):
+                    try:
+                        os.remove(os.path.join(self.dir, name))
+                    except OSError:
+                        pass
+
+    def _process_running(self, image_name: str) -> bool:
+        """True if a process with this image name exists. Searches the
+        tasklist output for the image name itself — locale-proof,
+        unlike parsing its (localized) status column."""
+        r = run(["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"])
+        return image_name.lower() in (r.stdout or "").lower()
+
+    def _kill_and_wait(self) -> None:
+        """Kill agent + overlay and WAIT until they are really gone.
+        taskkill returns before the image file is unlocked; copying
+        immediately races the dying process and fails with
+        [Errno 13] Permission denied (v0.2.6 first attempt)."""
+        import time
+        for image in ("AttentionTimeOverlay.exe",
+                      "AttentionTimeAgent.exe"):
+            run(["taskkill", "/F", "/IM", image])
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if not (self._process_running("AttentionTimeAgent.exe")
+                    or self._process_running("AttentionTimeOverlay.exe")):
+                return
+            time.sleep(0.5)
+        self.log("WARNING: old agent/overlay process still running "
+                 "after 15 s; copy will rename the locked files aside.")
+
+    def _copy_with_retry(self, src: str, dst: str) -> None:
+        """Copy over a possibly-running .exe. Windows locks a running
+        image against overwrite/delete but allows RENAMING it, so on
+        PermissionError rename the old file to <name>.old and copy
+        into the freed name. Retries for ~15 s, re-killing the old
+        processes between attempts, before giving up."""
+        import time
+        last_exc: Exception | None = None
+        for _ in range(15):
+            try:
+                shutil.copy2(src, dst)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                try:
+                    if os.path.exists(dst):
+                        os.replace(dst, dst + ".old")
+                    shutil.copy2(src, dst)
+                    return
+                except (PermissionError, OSError):
+                    pass
+                run(["taskkill", "/F", "/IM", "AttentionTimeAgent.exe"])
+                run(["taskkill", "/F", "/IM", "AttentionTimeOverlay.exe"])
+                time.sleep(1)
+        raise RuntimeError(
+            f"could not overwrite {dst} after 15 s of retries "
+            f"({last_exc}). Reboot the PC and run the installer again "
+            "before logging in as Charlie.")
 
     # -- install ------------------------------------------------------
     def install(self, charlie: str, parent: str, worker_url: str,
@@ -279,12 +346,12 @@ class Installer:
         self._prepare_existing_install()
         agent_exe = os.path.join(self.dir, "AttentionTimeAgent.exe")
         overlay_exe = os.path.join(self.dir, "AttentionTimeOverlay.exe")
-        shutil.copy2(agent_src, agent_exe)
-        shutil.copy2(overlay_src, overlay_exe)
+        self._copy_with_retry(agent_src, agent_exe)
+        self._copy_with_retry(overlay_src, overlay_exe)
         nssm_exe = None
         if nssm_src:
             nssm_exe = os.path.join(self.dir, "nssm.exe")
-            shutil.copy2(nssm_src, nssm_exe)
+            self._copy_with_retry(nssm_src, nssm_exe)
 
         # Install dir ACLs FIRST, with (OI)(CI) so the .exe files
         # inherit them (SYSTEM + Admins full, Users read+execute for
@@ -483,19 +550,18 @@ class SetupApp:
 
         self.entries: dict[str, ttk.Entry] = {}
         fields = [
-            ("charlie", "查理的 Windows 用户名（初始值，可在面板里改）", "例如 charlie"),
-            ("parent", "家长管理员用户名（初始值，可在面板里改）", "例如 xiaojun"),
-            ("device_id", "设备 ID", "win-charlie-laptop"),
-            ("pin", "家长 PIN（4–8 位数字，只有家长知道）", "4–8 位数字"),
+            ("charlie", "查理的 Windows 用户名（初始值，可在面板里改）",
+             DEFAULT_CHARLIE_USERNAME),
+            ("parent", "家长管理员用户名（初始值，可在面板里改）",
+             DEFAULT_PARENT_USERNAME),
+            ("device_id", "设备 ID", DEFAULT_DEVICE_ID),
+            ("pin", "家长 PIN（4–8 位数字，只有家长知道）", ""),
         ]
-        for key, label, hint in fields:
+        for key, label, default in fields:
             ttk.Label(frm, text=label).pack(anchor="w")
             e = ttk.Entry(frm, width=70,
                           show="•" if key == "pin" else "")
-            e.insert(0, hint if key == "device_id" else "")
-            if key == "device_id":
-                e.config(foreground="grey")
-                e.bind("<FocusIn>", lambda ev, w=e: self._clear_hint(w))
+            e.insert(0, default)
             e.pack(anchor="w", pady=(0, 8))
             self.entries[key] = e
 
@@ -524,11 +590,6 @@ class SetupApp:
         if not is_admin():
             self._log("注意：当前不是管理员身份。点“安装”时会先请求提权。")
         self._pump()
-
-    def _clear_hint(self, widget):
-        if widget.cget("foreground") == "grey":
-            widget.delete(0, "end")
-            widget.config(foreground="black")
 
     def _browse(self):
         d = filedialog.askdirectory(initialdir=self.dir_entry.get())
@@ -564,9 +625,6 @@ class SetupApp:
                 self.root.destroy()
             return
         vals = {k: e.get().strip() for k, e in self.entries.items()}
-        if vals["device_id"] == "win-charlie-laptop" and \
-                self.entries["device_id"].cget("foreground") == "grey":
-            vals["device_id"] = "win-charlie-laptop"
         errors = []
         if not vals["charlie"]:
             errors.append("请填写查理的 Windows 用户名。")
@@ -638,7 +696,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2, still current in 0.2.6): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.2.7): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

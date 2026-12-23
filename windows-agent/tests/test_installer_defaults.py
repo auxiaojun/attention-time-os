@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -116,7 +117,7 @@ class TestDirectoryAcls(unittest.TestCase):
         import inspect
         src = inspect.getsource(setup_gui.Installer.install)
         self.assertLess(src.index("_prepare_existing_install"),
-                        src.index("shutil.copy2"))
+                        src.index("_copy_with_retry(agent_src"))
         prep = inspect.getsource(
             setup_gui.Installer._prepare_existing_install)
         self.assertIn('"sc", "stop"', prep)
@@ -125,7 +126,7 @@ class TestDirectoryAcls(unittest.TestCase):
         # back to a Scheduled Task and left both behind).
         self.assertIn('"sc", "delete"', prep)
         self.assertIn('"/delete", "/tn", SERVICE_NAME', prep)
-        self.assertIn("AttentionTimeOverlay.exe", prep)
+        self.assertIn("_kill_and_wait", prep)
         self.assertIn("Administrators:(OI)(CI)F", prep)
 
     def test_running_check_is_locale_proof(self):
@@ -164,7 +165,80 @@ class TestUsernameExistence(unittest.TestCase):
         self.assertIn("user_exists", src)
         # The check must run before any file is copied.
         self.assertLess(src.index("user_exists"),
-                        src.index("shutil.copy2"))
+                        src.index("_copy_with_retry(agent_src"))
+
+
+@unittest.skipIf(setup_gui is None, "tkinter unavailable")
+class TestPrefilledDefaults(unittest.TestCase):
+    """Parent request 2026-12-23: pre-fill everything except the PIN."""
+
+    def test_defaults_match_this_laptop(self):
+        self.assertEqual(setup_gui.DEFAULT_CHARLIE_USERNAME, "charl")
+        self.assertEqual(setup_gui.DEFAULT_PARENT_USERNAME, "xiaoj")
+        self.assertEqual(setup_gui.DEFAULT_INSTALL_DIR,
+                         r"d:\Program Files\AttentionTimeOS")
+
+    def test_pin_is_never_prefilled(self):
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "setup_gui.py"), encoding="utf-8") as f:
+            src = f.read()
+        m = re.search(r'fields = \[(.*?)\]\n', src, re.S)
+        self.assertIsNotNone(m)
+        block = m.group(1)
+        self.assertIn("DEFAULT_CHARLIE_USERNAME", block)
+        self.assertIn("DEFAULT_PARENT_USERNAME", block)
+        # PIN entry default is the empty string, nothing else.
+        self.assertRegex(block, r'\("pin",[^)]*""\)')
+
+
+@unittest.skipIf(setup_gui is None, "tkinter unavailable")
+class TestCopyOverRunningExe(unittest.TestCase):
+    """v0.2.6 first attempt: overwriting the still-running agent exe
+    failed [Errno 13] — taskkill returns before the image unlocks."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.src = os.path.join(self.dir, "new.exe")
+        self.dst = os.path.join(self.dir, "AttentionTimeAgent.exe")
+        with open(self.src, "wb") as f:
+            f.write(b"new")
+        with open(self.dst, "wb") as f:
+            f.write(b"old")
+        self.inst = setup_gui.Installer(self.dir, lambda msg: None)
+
+    def test_plain_copy(self):
+        self.inst._copy_with_retry(self.src, self.dst)
+        with open(self.dst, "rb") as f:
+            self.assertEqual(f.read(), b"new")
+
+    def test_locked_dst_renamed_aside(self):
+        # First copy2 raises PermissionError (running image); the
+        # rename-aside path must then succeed and keep the old file.
+        import shutil as _shutil
+        real_copy2 = _shutil.copy2
+        calls = []
+
+        def flaky(s, d, **kw):
+            calls.append(d)
+            if len(calls) == 1:
+                raise PermissionError(13, "Permission denied", d)
+            return real_copy2(s, d, **kw)
+
+        with mock.patch.object(setup_gui.shutil, "copy2", flaky):
+            self.inst._copy_with_retry(self.src, self.dst)
+        with open(self.dst, "rb") as f:
+            self.assertEqual(f.read(), b"new")
+        with open(self.dst + ".old", "rb") as f:
+            self.assertEqual(f.read(), b"old")
+
+    def test_prepare_waits_for_processes(self):
+        import inspect
+        prep = inspect.getsource(
+            setup_gui.Installer._prepare_existing_install)
+        self.assertIn("_kill_and_wait", prep)
+        kill = inspect.getsource(setup_gui.Installer._kill_and_wait)
+        self.assertIn("_process_running", kill)
 
 
 if __name__ == "__main__":
