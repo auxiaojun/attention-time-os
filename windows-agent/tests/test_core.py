@@ -253,7 +253,7 @@ class TestAgentUsernameChange(unittest.TestCase):
 
         class FakeClient:
             def __init__(self): self.calls = 0
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 self.calls += 1
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "locked": False,
@@ -266,7 +266,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         self.assertEqual(agent.state.charlie_username, "charlie2")
 
         class FailingClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 raise urllib.error.URLError("offline")
         agent.client = FailingClient()
         agent.sync()  # offline: keep last-known mapping, do not crash/reset
@@ -284,7 +284,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         self.assertEqual(agent.state.remaining, 0)
 
         class AddTimeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 600,
                         "consumed_seconds": 5400, "remaining_seconds": 600,
                         "locked": False}
@@ -304,7 +304,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         self.assertEqual(agent.state.remaining, 4400)
 
         class SubtractTimeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "remaining_seconds": 3800,
                         "locked": False}
@@ -321,7 +321,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         self.assertEqual(agent.state.remaining, 5000)
 
         class OldWorkerClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "locked": False}
         agent.client = OldWorkerClient()
@@ -385,7 +385,7 @@ class TestAgentPinSync(unittest.TestCase):
         server_pin = self._server_pin("2222")
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "locked": False,
                         "settings": {"charlie_username": "charlie",
@@ -408,7 +408,7 @@ class TestAgentPinSync(unittest.TestCase):
         agent, _ = self._make_agent(pin="1111")
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "locked": False,
                         "settings": {"charlie_username": "charlie",
@@ -421,7 +421,7 @@ class TestAgentPinSync(unittest.TestCase):
         agent, _ = self._make_agent(pin="1111")
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "lease_id": 1, "lease_remaining_seconds": 1800,
                         "consumed_seconds": 1000, "locked": False,
                         "settings": {"charlie_username": "charlie",
@@ -587,7 +587,7 @@ class TestAgentDayAnchor(unittest.TestCase):
         self._set_anchor(agent, "2026-12-07", consumed=5000)
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "date": "2026-12-08",
                         "server_time_unix": 0,  # replaced below
                         "lease_id": 1, "lease_remaining_seconds": 1800,
@@ -597,7 +597,7 @@ class TestAgentDayAnchor(unittest.TestCase):
         srv_unix = self._unix(2026, 12, 8, 0) + 1800  # Dec 8 00:30 EST
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "date": "2026-12-08",
                         "server_time_unix": srv_unix,
                         "lease_id": 1, "lease_remaining_seconds": 1800,
@@ -618,7 +618,7 @@ class TestAgentDayAnchor(unittest.TestCase):
         srv_unix = self._unix(2026, 12, 7, 15)
 
         class FakeClient:
-            def heartbeat(self, *a):
+            def heartbeat(self, *a, **kw):
                 return {"ok": True, "date": "2026-12-07",
                         "server_time_unix": srv_unix,
                         "lease_id": 1, "lease_remaining_seconds": 1500,
@@ -799,7 +799,7 @@ class TestAgentPause(unittest.TestCase):
 
         class FakeClient:
             def __init__(self, resp): self.resp = resp
-            def heartbeat(self, *a): return self.resp
+            def heartbeat(self, *a, **kw): return self.resp
 
         agent.client = FakeClient(self._heartbeat(paused=True))
         agent.sync()
@@ -1126,10 +1126,10 @@ class TestAgentDisplay(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     """APP_VERSION (version.py) is the single source of truth: every
     build must be identifiable on the running app (overlay, installer,
-    panel). This batch is 0.2.7."""
+    panel). This batch is 0.2.8."""
 
     def test_version_is_0_2_3_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.2.7")
+        self.assertEqual(APP_VERSION, "0.2.8")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1161,6 +1161,42 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.2.7")
+        self.assertEqual(captured.get("agent_version"), "0.2.8")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)
+
+    def test_heartbeat_carries_gate_diagnostics(self):
+        # v0.2.8: sync() must attach what the metering gates see, so a
+        # frozen countdown is diagnosable from the server.
+        import tempfile
+        from agent import Agent
+        from state import StateStore
+        captured = {}
+
+        class DiagClient:
+            def heartbeat(self, *a, **kw):
+                captured.update(kw)
+                return {"ok": True, "lease_id": 1,
+                        "lease_remaining_seconds": 1800,
+                        "consumed_seconds": 0, "locked": False}
+
+        tmp = tempfile.mkdtemp()
+        config = {"worker_url": "https://example.workers.dev",
+                  "device_id": "win-1", "device_token": "t",
+                  "charlie_username": "charl",
+                  "parent_admin_username": "xiaoj",
+                  "pin_salt_hex": "00" * 16, "pin_hash_hex": "00" * 32}
+        api = FakeWinApi(display_on=True, username="charl")
+        agent = Agent(config, api, DiagClient(),
+                      StateStore(os.path.join(tmp, "state.bin")))
+        agent.sync()
+        diag = captured.get("diag")
+        self.assertIsInstance(diag, dict)
+        for key in ("console_username", "session_flags",
+                    "workstation_locked", "display_on",
+                    "display_report_on", "is_charlie",
+                    "charlie_username_setting", "paused",
+                    "remaining_seconds"):
+            self.assertIn(key, diag)
+        self.assertEqual(diag["console_username"], "charl")
+        self.assertTrue(diag["is_charlie"])

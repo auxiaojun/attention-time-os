@@ -16,9 +16,13 @@ Results recorded at build time (re-run to confirm on your machine):
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
-  `test_installer_defaults.py`: **167 tests, all
-  passing** (was 162). New coverage in this build (v0.2.7, copy-over-
-  running-exe fix + pre-filled installer fields, 2026-12-23):
+  `test_installer_defaults.py`: **168 tests, all
+  passing** (was 167). New coverage in this build (v0.2.8, gate
+  diagnostics after the countdown froze in Charlie's session):
+  - Heartbeat carries diag (console username, raw SessionFlags,
+    lock/display gate inputs); Worker stores + returns it
+    (`cloudflare/tests/worker-diag-test.mjs`, 11 checks).
+  - Previous build (v0.2.7, copy-over-running-exe fix):
   - Copy renames a locked exe aside and retries; prepare waits for
     old processes to actually exit; installer fields pre-filled
     (charl / xiaoj / D: install dir) except the PIN.
@@ -104,8 +108,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.2.7"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.2.7`
+  - Version: `APP_VERSION = "0.2.8"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.2.8`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -283,10 +287,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.2.7".
-- [ ] The countdown overlay shows "v0.2.7" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.2.7".
-- [ ] The parent panel's device table shows "笔记本版本 v0.2.7" for the
+- [ ] The installer window title shows "Attention Time OS v0.2.8".
+- [ ] The countdown overlay shows "v0.2.8" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.2.8".
+- [ ] The parent panel's device table shows "笔记本版本 v0.2.8" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -356,5 +360,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.2.7
+  verified by reading only; confirm the installer title shows v0.2.8
   on the real laptop (checklist F6).

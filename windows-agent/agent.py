@@ -164,11 +164,13 @@ class SyncClient:
             return json.loads(resp.read())
 
     def heartbeat(self, used_seconds: int, display_on: bool,
-                  monotonic_ms: int, lease_id: int | None) -> dict:
+                  monotonic_ms: int, lease_id: int | None,
+                  diag: dict | None = None) -> dict:
         return self._post("/heartbeat", {
             "device_id": self.device_id, "used_seconds": used_seconds,
             "display_on": display_on, "monotonic_ms": monotonic_ms,
-            "lease_id": lease_id, "agent_version": APP_VERSION})
+            "lease_id": lease_id, "agent_version": APP_VERSION,
+            "diag": diag})
 
 
 class Agent:
@@ -592,9 +594,22 @@ class Agent:
         """Heartbeat. On failure (offline) keep counting against the lease;
         the lease is the only spendable credit while offline."""
         try:
+            # Gate diagnostics ride every heartbeat (v0.2.8): what the
+            # agent sees (console user, lock flag, display report) so
+            # a frozen countdown is diagnosable from the server.
+            diag = self.api.diagnostics()
+            diag.update({
+                "is_charlie": self.is_charlie(),
+                "charlie_username_setting": self.charlie,
+                "parent_mode": self.parent_mode,
+                "locked": self.locked,
+                "paused": self.state.paused,
+                "remaining_seconds": self.state.remaining,
+                "consumed_seconds": self.state.consumed_seconds,
+            })
             resp = self.client.heartbeat(
                 self._used_since_sync, self.api.display_on(),
-                self.api.monotonic_ms(), self.state.lease_id)
+                self.api.monotonic_ms(), self.state.lease_id, diag=diag)
         except (urllib.error.URLError, TimeoutError, OSError):
             return  # offline: lease enforcement continues locally
         self._used_since_sync = 0

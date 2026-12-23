@@ -258,6 +258,32 @@ class WinApi:
         except Exception:
             return ""
 
+    def _session_info_ex(self) -> tuple[int, int] | None:
+        """(SessionState, SessionFlags) for the console session, or
+        None if the query failed. Raw values, for diagnostics."""
+        sid = self._console_session_id()
+        if sid is None:
+            return None
+        try:
+            got = self._wts_query(sid, self._WTS_SESSION_INFO_EX)
+            if got is None:
+                return None
+            buf, nbytes = got
+            try:
+                # WTSINFOEXW: DWORD Level; then WTSINFOEX_LEVEL1_W
+                # { ULONG SessionId; WTS_CONNECTSTATE_CLASS
+                #   SessionState; LONG SessionFlags; }
+                if nbytes < 16:
+                    return None
+                import ctypes
+                state = ctypes.c_long.from_address(buf.value + 8).value
+                flags = ctypes.c_long.from_address(buf.value + 12).value
+                return int(state), int(flags)
+            finally:
+                self._ctypes.windll.wtsapi32.WTSFreeMemory(buf)
+        except Exception:
+            return None
+
     def is_workstation_locked(self) -> bool:
         """True if the console session is locked or nobody is logged on.
 
@@ -269,27 +295,41 @@ class WinApi:
             return False
         if not self.active_username():
             return True
-        sid = self._console_session_id()
-        if sid is None:
-            return True
-        try:
-            got = self._wts_query(sid, self._WTS_SESSION_INFO_EX)
-            if got is None:
-                return False
-            buf, nbytes = got
-            try:
-                # WTSINFOEXW: DWORD Level; then WTSINFOEX_LEVEL1_W
-                # { ULONG SessionId; WTS_CONNECTSTATE_CLASS
-                #   SessionState; LONG SessionFlags; } — flags at +12.
-                if nbytes < 16:
-                    return False
-                import ctypes
-                flags = ctypes.c_long.from_address(buf.value + 12).value
-                return flags == self._WTS_SESSIONSTATE_LOCK
-            finally:
-                self._ctypes.windll.wtsapi32.WTSFreeMemory(buf)
-        except Exception:
+        info = self._session_info_ex()
+        if info is None:
             return False
+        return info[1] == self._WTS_SESSIONSTATE_LOCK
+
+    def diagnostics(self) -> dict:
+        """What the metering gates actually see, for the heartbeat.
+
+        Added 2026-12-23 after the installed countdown still did not
+        move in Charlie's session (v0.2.7): reading the code could
+        not distinguish a wrong console username, a reversed lock
+        flag, or a display report stuck off. The agent now reports
+        the raw gate inputs to the server every heartbeat so the
+        failure is visible in data, not guessed at."""
+        report = None
+        report_age = None
+        try:
+            report = load_display_report(self._display_state_path)
+            if report is not None:
+                report_age = self.monotonic_ms() - int(report["monotonic_ms"])
+        except Exception:
+            report = None
+        info = self._session_info_ex() if self._is_windows else None
+        return {
+            "console_session_id": (self._console_session_id()
+                                   if self._is_windows else None),
+            "console_username": self.active_username(),
+            "session_state": info[0] if info else None,
+            "session_flags": info[1] if info else None,
+            "workstation_locked": self.is_workstation_locked(),
+            "display_on": self.display_on(),
+            "display_report_on": (bool(report["on"])
+                                  if report is not None else None),
+            "display_report_age_ms": report_age,
+        }
 
     def lock_workstation(self) -> bool:
         """Lock the console session (disconnect it to the logon screen).

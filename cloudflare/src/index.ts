@@ -166,20 +166,68 @@ async function recordDeviceVersion(env: Env, deviceId: string,
   }
 }
 
-async function listDevices(env: Env): Promise<Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null }>> {
+// ---- Gate diagnostics (2026-12-23, agent v0.2.8) ----
+// The agent reports what its metering gates see on every heartbeat
+// (console username, raw SessionFlags, display report state, ...)
+// after the installed countdown froze in Charlie's session and code
+// reading could not distinguish which gate was closed. Stored as
+// JSON on the device row, returned by /parent/status. Telemetry
+// only: invalid/oversized diag never fails the heartbeat; the column
+// is added self-healing like agent_version.
+async function recordDeviceDiag(env: Env, deviceId: string,
+                                diag: unknown, nowSec: number): Promise<void> {
+  if (!diag || typeof diag !== "object" || Array.isArray(diag)) return;
+  let text: string;
+  try {
+    text = JSON.stringify(diag);
+  } catch {
+    return;
+  }
+  if (text.length > 2000) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE devices SET diag = ?, last_seen_at = ? WHERE device_id = ?",
+    ).bind(text, nowSec, deviceId).run();
+  } catch {
+    try {
+      await env.DB.prepare(
+        "ALTER TABLE devices ADD COLUMN diag TEXT",
+      ).run();
+      await env.DB.prepare(
+        "UPDATE devices SET diag = ?, last_seen_at = ? WHERE device_id = ?",
+      ).bind(text, nowSec, deviceId).run();
+    } catch {
+      // Telemetry must never break the heartbeat.
+    }
+  }
+}
+
+async function listDevices(env: Env): Promise<Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null; diag: unknown }>> {
+  const parseDiag = (raw: unknown): unknown => {
+    if (typeof raw !== "string" || !raw) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  };
   try {
     const rows = await env.DB.prepare(
-      "SELECT device_id, platform, label, last_seen_at, agent_version FROM devices ORDER BY device_id",
+      "SELECT device_id, platform, label, last_seen_at, agent_version, diag FROM devices ORDER BY device_id",
     ).all();
-    return (rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null }>;
+    return ((rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null; diag: string | null }>).map(
+      (r) => ({ ...r, diag: parseDiag(r.diag) }));
   } catch {
-    // Database predates the agent_version column: fall back to the old
-    // select and report null (panel shows "未知（旧版）").
-    const rows = await env.DB.prepare(
-      "SELECT device_id, platform, label, last_seen_at FROM devices ORDER BY device_id",
-    ).all();
-    return ((rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null }>).map(
-      (r) => ({ ...r, agent_version: null }));
+    // Database predates the diag/agent_version columns: fall back.
+    try {
+      const rows = await env.DB.prepare(
+        "SELECT device_id, platform, label, last_seen_at, agent_version FROM devices ORDER BY device_id",
+      ).all();
+      return ((rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null; agent_version: string | null }>).map(
+        (r) => ({ ...r, diag: null }));
+    } catch {
+      const rows = await env.DB.prepare(
+        "SELECT device_id, platform, label, last_seen_at FROM devices ORDER BY device_id",
+      ).all();
+      return ((rows.results ?? []) as Array<{ device_id: string; platform: string; label: string | null; last_seen_at: number | null }>).map(
+        (r) => ({ ...r, agent_version: null, diag: null }));
+    }
   }
 }
 
@@ -347,7 +395,7 @@ export default {
         const body = await req.json() as {
           device_id?: string; used_seconds?: number; display_on?: boolean;
           monotonic_ms?: number; lease_id?: number | null;
-          agent_version?: unknown;
+          agent_version?: unknown; diag?: unknown;
         };
         const deviceId = body.device_id ?? "";
         if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
@@ -376,6 +424,7 @@ export default {
         // the panel can show it. Never affects billing; failures are
         // swallowed inside recordDeviceVersion.
         await recordDeviceVersion(env, deviceId, body.agent_version, nowSec);
+        await recordDeviceDiag(env, deviceId, body.diag, nowSec);
 
         // 2) Lease: reuse a live lease if it still has credit and time left,
         //    otherwise issue a new one capped at remaining pool / lease size.
