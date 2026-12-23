@@ -154,6 +154,66 @@ def parse_session_info_ex(raw: bytes) -> tuple[int, int, int] | None:
     return int(session_id), int(state), int(flags)
 
 
+def set_monitors_power_ddc(on: bool) -> int:
+    """DDC/CI power for physical monitors (VCP 0xD6: 1=on, 4=off).
+
+    Used by black-cover 熄屏听 (v0.3.4) to truly power the external
+    Dell off while the system stays awake — SC_MONITORPOWER would
+    sleep the whole S0-standby laptop. Internal panels normally
+    reject DDC power (brightness handles them instead); failures
+    are ignored per monitor. Returns how many monitors accepted.
+    Value 4 (off/standby), never 5 (hard power off may kill the
+    DDC channel needed to wake it again)."""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        class PHYSICAL_MONITOR(ctypes.Structure):
+            _fields_ = [("hPhysicalMonitor", wintypes.HANDLE),
+                        ("szPhysicalMonitorDescription",
+                         wintypes.WCHAR * 128)]
+
+        user32 = ctypes.windll.user32
+        dxva2 = ctypes.windll.dxva2
+        hmonitors = []
+        proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+            ctypes.POINTER(RECT), wintypes.LPARAM)
+
+        def _cb(hmon, _hdc, _lprc, _lparam):
+            hmonitors.append(hmon)
+            return True
+
+        cb = proc_type(_cb)
+        user32.EnumDisplayMonitors(None, None, cb, 0)
+        done = 0
+        for hmon in hmonitors:
+            count = wintypes.DWORD(0)
+            if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(
+                    hmon, ctypes.byref(count)) or count.value == 0:
+                continue
+            arr = (PHYSICAL_MONITOR * count.value)()
+            if not dxva2.GetPhysicalMonitorsFromHMONITOR(
+                    hmon, count.value, arr):
+                continue
+            try:
+                for pm in arr:
+                    if dxva2.SetVCPFeature(pm.hPhysicalMonitor, 0xD6,
+                                           1 if on else 4):
+                        done += 1
+            finally:
+                dxva2.DestroyPhysicalMonitors(count.value, arr)
+        return done
+    except Exception:
+        return 0
+
+
 class WinApi:
     """Real Windows calls. Safe no-ops / fallbacks off Windows."""
 
@@ -244,7 +304,11 @@ class WinApi:
     def screen_off_mode(self) -> None:
         """Power ALL displays off (SC_MONITORPOWER, 2). Audio keeps playing.
         This is the explicit '熄屏听' action: the user taps it in the overlay,
-        displays go dark, metering pauses until any input wakes them."""
+        displays go dark, metering pauses until any input wakes them.
+
+        NOTE (v0.3.3): no longer used by 熄屏听 on the real laptop —
+        S0 Modern Standby sleeps the whole machine on display-off.
+        Kept for completeness; black cover + DDC is the live path."""
         if not self._is_windows:
             return
         try:
@@ -255,6 +319,7 @@ class WinApi:
             user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
         except Exception:
             pass
+
 
     # -- workstation lock / user --
     # SESSION-0 RULE (v0.2.5, first real install): the agent runs as a

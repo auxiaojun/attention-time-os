@@ -16,9 +16,19 @@ Results recorded at build time (re-run to confirm on your machine):
   available on this Linux box); `agent.py` guards its Tkinter import
   behind `os.name == "nt"`.
 - `test_core.py` + `test_display.py` + `test_ipc.py` +
-  `test_installer_defaults.py`: **175 tests, all
-  passing** (was 173). New coverage in this build (v0.3.2,
-  awake-hold for 熄屏听):
+  `test_installer_defaults.py`: **176 tests, all
+  passing** (was 175). New coverage in this build (v0.3.4,
+  power-saving black cover; includes unreleased v0.3.3):
+  - 熄屏听: black cover + external monitor DDC/CI off (VCP 0xD6=4,
+    never 5) + internal panel brightness saved/set 0/restored,
+    serialized with generation guard against rapid toggle races.
+  - Previous build (v0.3.3, black-cover 熄屏听):
+  - S0-only laptop sleeps whole machine on display-off (verified
+    live; awake-hold did not stop it), so 熄屏听 covers every
+    monitor black and reports "off" manually; any input dismisses
+    and metering resumes; OS notifications cannot flip the report
+    while the cover is up.
+  - Previous build (v0.3.2, awake-hold for 熄屏听):
   - Watcher holds ES_SYSTEM_REQUIRED (dedicated thread) before
     displays power off so Modern Standby cannot sleep the machine
     and stop the music; released on display-on, 4h safety cap.
@@ -127,8 +137,8 @@ Results recorded at build time (re-run to confirm on your machine):
     PIN resets the counter immediately; lockout survives a reload from
     `state.bin`; lockout doubles per block (5 → 10 → 20 → 30 min cap);
     no PIN value is ever logged.
-  - Version: `APP_VERSION = "0.3.2"` is a valid `X.Y.Z`; the heartbeat
-    body includes `agent_version`; the overlay renders `v0.3.2`
+  - Version: `APP_VERSION = "0.3.4"` is a valid `X.Y.Z`; the heartbeat
+    body includes `agent_version`; the overlay renders `v0.3.4`
     (mocked Tk); the Worker stores and returns the device version
     (`worker-version-test.mjs`, 18/18 PASS — unknown/old versions show
     as `null`, heartbeat never fails on bad telemetry).
@@ -306,10 +316,10 @@ for the metering checks. Check each box only after seeing it happen.
       `state.bin` read path is gone). Delete / rename `status.json`
       while watching → the countdown shows "剩余 --:--", never a frozen
       old number; the service rewrites it within 1 s.
-- [ ] The installer window title shows "Attention Time OS v0.3.2".
-- [ ] The countdown overlay shows "v0.3.2" in small grey text under the
-      countdown; the lock screen shows "Attention Time OS v0.3.2".
-- [ ] The parent panel's device table shows "笔记本版本 v0.3.2" for the
+- [ ] The installer window title shows "Attention Time OS v0.3.4".
+- [ ] The countdown overlay shows "v0.3.4" in small grey text under the
+      countdown; the lock screen shows "Attention Time OS v0.3.4".
+- [ ] The parent panel's device table shows "笔记本版本 v0.3.4" for the
       laptop after its first heartbeat. A device still on the old exe
       (if any) shows "未知（旧版）".
 
@@ -379,5 +389,5 @@ for the metering checks. Check each box only after seeing it happen.
 - NSSM service install path (only the Scheduled-Task fallback path was
   reviewed by reading; NSSM itself was not run here).
 - The `install.ps1` version read (`Select-String` on `version.py`) was
-  verified by reading only; confirm the installer title shows v0.3.2
+  verified by reading only; confirm the installer title shows v0.3.4
   on the real laptop (checklist F6).

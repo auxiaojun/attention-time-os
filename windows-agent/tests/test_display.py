@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.3.2")
+        self.assertEqual(APP_VERSION, "0.3.4")
         self.assertIsNotNone(ov.version_label)
 
     def test_countdown_on_every_monitor(self):
@@ -235,7 +235,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.3.2" in t for t in texts))
+            self.assertTrue(any("v0.3.4" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -271,7 +271,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.3.2: the overlay reports user-session idle in the display
+    """v0.3.4: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -362,7 +362,7 @@ class TestOverlayTaskSettings(unittest.TestCase):
 
 
 class TestWatcherForegroundGate(unittest.TestCase):
-    """Parallel overlays (v0.3.2): only the foreground session's
+    """Parallel overlays (v0.3.4): only the foreground session's
     watcher may write the shared display report."""
 
     def test_background_session_does_not_write(self):
@@ -420,6 +420,28 @@ class TestAwakeHold(unittest.TestCase):
         watcher._on_setting(CONSOLE_DISPLAY_STATE_GUID_BYTES,
                             struct.pack("<I", 1))
         self.assertFalse(watcher._hold_requested.is_set())
+
+
+class TestManualOff(unittest.TestCase):
+    """Black-cover 熄屏听 (v0.3.4): manual off report must not be
+    flipped back by OS display notifications while cover is up."""
+
+    def test_manual_off_ignores_os_notifications(self):
+        import struct
+        import tempfile
+        import overlay
+        path = os.path.join(tempfile.mkdtemp(), "display_state.json")
+        watcher = overlay.DisplayPowerWatcher(path)
+        watcher.set_manual_off(True)
+        report = load_display_report(path)
+        self.assertIs(report["on"], False)
+        # OS says display on (e.g. timeout wake) — still off.
+        watcher._on_setting(CONSOLE_DISPLAY_STATE_GUID_BYTES,
+                            struct.pack("<I", 1))
+        self.assertIs(watcher._on, False)
+        watcher.set_manual_off(False)
+        report = load_display_report(path)
+        self.assertIs(report["on"], True)
 
 
 class TestSessionZeroGuards(unittest.TestCase):

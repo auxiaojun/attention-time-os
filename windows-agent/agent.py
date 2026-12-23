@@ -744,17 +744,22 @@ def main() -> int:
 
             _watcher = start_display_power_watcher(
                 default_display_state_path())
+            _overlay_holder = {}
 
             def _on_screen_off():
-                # Hold awake before displays off (Modern Standby
-                # would otherwise sleep the whole machine).
+                # Black-cover 熄屏听 (v0.3.3, see overlay_host).
                 if _watcher is not None:
-                    _watcher.hold_awake(True)
-                api.screen_off_mode()
+                    _watcher.set_manual_off(True)
+                ov = _overlay_holder.get("overlay")
+                if ov is not None:
+                    ov.show_black_cover(
+                        lambda: _watcher.set_manual_off(False)
+                        if _watcher is not None else None)
 
             def _on_parent():
                 pass  # PIN entry lives on the LockScreen, not the countdown.
             overlay = CountdownOverlay(_on_screen_off, _on_parent)
+            _overlay_holder["overlay"] = overlay
             agent.overlay = overlay  # type: ignore[attr-defined]
             _t.Thread(target=overlay.run, daemon=True).start()
         except Exception as exc:  # Tkinter unavailable: service still meters/locks

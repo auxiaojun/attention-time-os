@@ -26,7 +26,7 @@ from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
 from version import APP_VERSION
-from winapi import list_monitor_rects
+from winapi import list_monitor_rects, set_monitors_power_ddc
 
 # WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
 WM_POWERBROADCAST = 0x0218
@@ -79,6 +79,24 @@ class DisplayPowerWatcher:
         # set and clear must happen on the same thread.
         self._hold_requested = threading.Event()
         self._hold_thread: threading.Thread | None = None
+        # Manual black-cover 熄屏听 (v0.3.3): the laptop is S0 Modern
+        # Standby only — powering displays off sleeps the whole
+        # machine and stops the music, and ES_SYSTEM_REQUIRED does
+        # not stop display-off standby entry (both verified live
+        # 2026-12-23). So 熄屏听 no longer powers displays off: a
+        # black cover goes over every monitor and the report says
+        # "off" manually. While manual-off is active, OS display
+        # notifications must not flip the report back to "on".
+        self._manual_off = False
+        # Saved internal-panel brightness while black cover is up
+        # (v0.3.4 power saving: external monitor DDC-off + panel
+        # brightness 0, both restored automatically on dismiss).
+        self._saved_brightness: int | None = None
+        # Generation guard for power-save threads: a dismiss within
+        # the ~1 s WMI call must not let the stale "save" thread
+        # darken screens after the user already woke them.
+        self._power_gen = 0
+        self._power_lock = threading.Lock()
 
     # How often the report file is rewritten with the last known state
     # + idle time. Must stay well under the service's 10 s staleness
@@ -155,24 +173,28 @@ class DisplayPowerWatcher:
             pass
 
     def _hold_loop(self) -> None:
+        # Never returns while the watcher lives: if it exited on
+        # release, a hold requested in the same instant could see
+        # the dying thread as "alive", skip starting a new one, and
+        # silently never hold (found in double-check 2026-12-23).
         held_since = None
         holding = False
         while not self._stop.is_set():
-            want = self._hold_requested.is_set()
-            if want and held_since is not None and \
+            if not self._hold_requested.is_set():
+                if holding:
+                    self._set_execution_state(False)
+                    holding = False
+                    held_since = None
+                self._hold_requested.wait(timeout=1.0)
+                continue
+            if held_since is not None and \
                     time.monotonic() - held_since > self.HOLD_MAX_SECONDS:
-                want = False
                 self._hold_requested.clear()
-            if want and not holding:
+                continue
+            if not holding:
                 self._set_execution_state(True)
                 holding = True
                 held_since = time.monotonic()
-            elif not want and holding:
-                self._set_execution_state(False)
-                holding = False
-                held_since = None
-            if not want and not holding:
-                return
             time.sleep(0.5)
         if holding:
             self._set_execution_state(False)
@@ -233,9 +255,88 @@ class DisplayPowerWatcher:
         while not self._stop.wait(self.REFRESH_SECONDS):
             self._write_report()
 
+    def _panel_brightness(self, set_to: int | None = None) -> int | None:
+        """Get (set_to=None) or set internal-panel brightness % via
+        WMI. Best-effort; None on any failure (desktop, no panel)."""
+        if os.name != "nt":
+            return None
+        try:
+            import subprocess
+            if set_to is None:
+                ps = ("(Get-CimInstance -Namespace root/WMI "
+                      "-ClassName WmiMonitorBrightness "
+                      "| Select-Object -First 1).CurrentBrightness")
+            else:
+                ps = ("Get-CimInstance -Namespace root/WMI "
+                      "-ClassName WmiMonitorBrightnessMethods "
+                      "| Invoke-CimMethod -MethodName WmiSetBrightness "
+                      f"-Arguments @{{Timeout=0; Brightness={int(set_to)}}}"
+                      " | Out-Null")
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive",
+                 "-Command", ps],
+                capture_output=True, text=True, timeout=15,
+                creationflags=0x08000000)  # CREATE_NO_WINDOW
+            if set_to is None and r.returncode == 0:
+                return int(r.stdout.strip())
+        except Exception:
+            pass
+        return None
+
+    def _power_save(self, save: bool) -> None:
+        """External monitor DDC off/on + panel brightness 0/restore.
+        Runs on a thread: PowerShell WMI calls take ~1 s and must
+        not block the Tk loop or the dismiss path."""
+        self._power_gen += 1
+        gen = self._power_gen
+
+        def work():
+            # Serialized: a rapid dismiss waits for the save thread
+            # to finish, then restores — never interleaved.
+            with self._power_lock:
+                if save:
+                    current = self._panel_brightness()
+                    if gen != self._power_gen:
+                        return
+                    if current is not None and current > 0:
+                        self._saved_brightness = current
+                        self._panel_brightness(0)
+                    if gen != self._power_gen:
+                        return
+                    set_monitors_power_ddc(False)
+                else:
+                    set_monitors_power_ddc(True)
+                    if gen != self._power_gen:
+                        return
+                    if self._saved_brightness is not None:
+                        self._panel_brightness(self._saved_brightness)
+                        self._saved_brightness = None
+        threading.Thread(target=work, daemon=True,
+                         name="power-save").start()
+
+    def set_manual_off(self, off: bool) -> None:
+        """Black-cover 熄屏听 on/off: report display off/on manually
+        (see _manual_off note) and hold/release the awake-hold."""
+        if off:
+            self._manual_off = True
+            self._on = False
+            self.hold_awake(True)
+            self._write_report()
+            self._power_save(True)
+        else:
+            self._manual_off = False
+            self._on = True
+            self.hold_awake(False)
+            self._write_report()
+            self._power_save(False)
+            if self._is_foreground_session():
+                self._nudge_cursor()
+
     def _on_setting(self, guid_bytes: bytes, data: bytes) -> None:
         """Handle one POWERBROADCAST_SETTING payload (also unit-testable
         via parse_console_display_state). Writes only real changes."""
+        if self._manual_off:
+            return  # black cover up: report stays "off" until dismiss
         on = parse_console_display_state(guid_bytes, data)
         if on is None:
             return
@@ -450,6 +551,73 @@ class CountdownOverlay:
         """Show / clear the paused state, keeping the frozen remaining."""
         self._paused = bool(paused)
         self._render()
+
+    # --- Black-cover 熄屏听 (v0.3.3) ---------------------------------
+    # S0 Modern Standby laptop: powering displays off sleeps the
+    # machine and stops the music. Instead, cover every monitor
+    # with a black window and report "display off" manually.
+    # Any key/click/mouse-move dismisses -> metering resumes, so
+    # there is no way to look at the screen for free.
+
+    @property
+    def cover_shown(self) -> bool:
+        return bool(getattr(self, "_black_covers", None))
+
+    def show_black_cover(self, on_dismiss) -> None:
+        if self.cover_shown:
+            return
+        self._black_covers = []
+        self._cover_dismiss = on_dismiss
+        self._cover_shown_at = time.monotonic()
+        self._cover_mouse_at = None
+        rects = list_monitor_rects() or [
+            (0, 0, self.root.winfo_screenwidth(),
+             self.root.winfo_screenheight())]
+        for (x, y, mw, mh) in rects:
+            cover = tk.Toplevel(self.root)
+            cover.attributes("-topmost", True)
+            cover.overrideredirect(True)
+            cover.configure(bg="black", cursor="none")
+            cover.geometry(f"{mw}x{mh}+{x}+{y}")
+            cover.bind("<Key>", lambda e: self.dismiss_black_cover())
+            cover.bind("<Button>", lambda e: self.dismiss_black_cover())
+            cover.bind("<Motion>", self._cover_motion)
+            self._black_covers.append(cover)
+        try:
+            self._black_covers[0].focus_force()
+        except Exception:
+            pass
+
+    def _cover_motion(self, event) -> None:
+        # Ignore the click-release jitter right after showing, and
+        # tiny movements; a real mouse move dismisses.
+        if time.monotonic() - self._cover_shown_at < 1.5:
+            return
+        pos = (event.x_root, event.y_root)
+        if self._cover_mouse_at is None:
+            self._cover_mouse_at = pos
+            return
+        if abs(pos[0] - self._cover_mouse_at[0]) + \
+                abs(pos[1] - self._cover_mouse_at[1]) > 8:
+            self.dismiss_black_cover()
+
+    def dismiss_black_cover(self) -> None:
+        covers = getattr(self, "_black_covers", None)
+        if not covers:
+            return
+        self._black_covers = []
+        for cover in covers:
+            try:
+                cover.destroy()
+            except Exception:
+                pass
+        callback = getattr(self, "_cover_dismiss", None)
+        self._cover_dismiss = None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
     def show_lock(self, on_pin, lockout_status=None) -> None:
         """Open the full-screen lock window (in its own thread).

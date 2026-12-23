@@ -111,6 +111,8 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
         marker = None
     try:
         if lock_is_active(marker, now_mono_ms):
+            if getattr(overlay, "cover_shown", False):
+                overlay.dismiss_black_cover()
             if not overlay.lock_shown:
                 overlay.show_lock(pin_attempt_fn,
                                   lockout_status=lockout_status_fn)
@@ -143,13 +145,19 @@ def main() -> int:
     # (fail closed) — metering keeps counting, never free time.
     watcher = start_display_power_watcher(default_display_state_path())
 
+    overlay = None
+
     def on_screen_off():
-        # Hold the system awake BEFORE displays power off, or Modern
-        # Standby drops the whole machine to sleep and the music
-        # stops (2026-12-23). Released on display-on.
+        # Black-cover 熄屏听 (v0.3.3): powering displays off sleeps
+        # this S0-standby laptop and stops the music, so cover the
+        # screens black and report "off" manually instead. Any
+        # input dismisses the cover and metering resumes.
         if watcher is not None:
-            watcher.hold_awake(True)
-        api.screen_off_mode()
+            watcher.set_manual_off(True)
+        if overlay is not None:
+            overlay.show_black_cover(
+                lambda: watcher.set_manual_off(False)
+                if watcher is not None else None)
 
     def on_parent():
         pass  # PIN entry lives on the LockScreen, not the countdown.
