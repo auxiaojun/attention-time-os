@@ -100,6 +100,8 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import (DayState, PARENT_MODE_IDLE_TIMEOUT_SECONDS,
+                  REST_AFTER_SECONDS, REST_BREAK_RESET_SECONDS,
+                  REST_REMINDER_MINUTES, REST_SECONDS,
                   RELOCK_POLL_SECONDS, base_limit_seconds,
                   base_limit_seconds_for_date, date_noon_unix_ny,
                   estimated_date_ny, normalize_username, parse_day_anchor,
@@ -403,7 +405,11 @@ class Agent:
                 paused=self.state.paused, locked=self.locked,
                 date=self.state.date, agent_version=APP_VERSION,
                 now_mono_ms=self.api.monotonic_ms(),
-                parent_mode=self.parent_mode)
+                parent_mode=self.parent_mode,
+                resting=self._resting(),
+                rest_remaining_seconds=self._rest_remaining_seconds(),
+                rest_reminder_minutes=getattr(
+                    self, "_rest_reminder_minutes", 0))
         except Exception:
             pass
 
@@ -415,6 +421,38 @@ class Agent:
                               now_mono_ms=self.api.monotonic_ms())
         except Exception:
             pass
+
+    def _resting(self) -> bool:
+        return self.state.rest_until_mono_ms > 0
+
+    def _rest_remaining_seconds(self) -> int:
+        if not self._resting():
+            return 0
+        left_ms = self.state.rest_until_mono_ms - self.api.monotonic_ms()
+        return max(0, (left_ms + 999) // 1000)
+
+    def try_rest_unlock(self):
+        """Forced-rest unlock button. Granted only once the 10-minute
+        rest elapsed; then streak resets and metering resumes (unless
+        another lock reason still applies). Returns (granted, left_s)."""
+        if not self._resting():
+            return False, 0
+        left = self._rest_remaining_seconds()
+        if left > 0:
+            return False, left
+        self.state.rest_until_mono_ms = 0
+        self.state.streak_seconds = 0
+        self.state.rest_reminders_fired = ()
+        self.store.save(self.state)
+        eff_parent_locked = (self.state.parent_locked and not (
+            self.state.parent_lock_suppressed
+            and self.state.parent_locked_at
+            == self.state.suppressed_locked_at))
+        if self.state.remaining > 0 and not eff_parent_locked:
+            self.locked = False
+        self._write_status()
+        self._write_lock_marker()
+        return True, 0
 
     def is_parent(self) -> bool:
         return self.api.active_username().lower() in self.parent_usernames
@@ -465,11 +503,47 @@ class Agent:
         # fires. A parent forced lock (parent_locked) still locks — pause
         # is not an unlock, and a machine already locked stays locked.
         paused = self.state.paused
-        if should_count(display_on, charlie, self.parent_mode, self.locked,
-                        paused=paused):
+        counting = should_count(display_on, charlie, self.parent_mode,
+                                self.locked, paused=paused)
+        if counting:
             self.state.consumed_seconds += 1
             self.state.lease_remaining_seconds = max(0, self.state.lease_remaining_seconds - 1)
             self._used_since_sync += 1
+            # Forced-rest streak: continuous counted screen time.
+            self.state.streak_seconds += 1
+            self._last_count_mono = time.monotonic()
+            to_rest = REST_AFTER_SECONDS - self.state.streak_seconds
+            for mins in REST_REMINDER_MINUTES:
+                if to_rest == mins * 60 and \
+                        mins not in self.state.rest_reminders_fired:
+                    self.state.rest_reminders_fired = tuple(sorted(
+                        set(self.state.rest_reminders_fired) | {mins}))
+                    self._rest_reminder_minutes = mins
+                    self._rest_reminder_at = time.monotonic()
+                    if self.overlay is not None:
+                        try:
+                            self.overlay.show_rest_reminder(mins)
+                        except Exception:
+                            pass
+            if self.state.streak_seconds >= REST_AFTER_SECONDS \
+                    and not self._resting():
+                self.state.rest_until_mono_ms = (
+                    self.api.monotonic_ms() + REST_SECONDS * 1000)
+                self.store.save(self.state)
+                self.do_lock()
+        elif not self._resting() and self.state.streak_seconds > 0:
+            # A real break (screen off / paused / away) of 10+ min
+            # resets the streak, same as completing the forced rest.
+            last = getattr(self, "_last_count_mono", None)
+            if last is not None and \
+                    time.monotonic() - last >= REST_BREAK_RESET_SECONDS:
+                self.state.streak_seconds = 0
+                self.state.rest_reminders_fired = ()
+        # Rest reminder flag stays in status.json for 30 s so the
+        # overlay host (1 s poll) reliably sees the change.
+        if getattr(self, "_rest_reminder_minutes", 0) and \
+                time.monotonic() - getattr(self, "_rest_reminder_at", 0) > 30:
+            self._rest_reminder_minutes = 0
         if not paused:
             for t in warnings_to_fire(prev_remaining, self.state.remaining):
                 self._warn(t)
@@ -483,12 +557,15 @@ class Agent:
             self.state.parent_lock_suppressed
             and self.state.parent_locked_at
             == self.state.suppressed_locked_at))
-        if should_lock(self.state.remaining, self.state.lease_remaining_seconds,
+        if self._resting() and charlie and not self.parent_mode:
+            self.do_lock()
+        elif should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
                        paused=paused):
             self.do_lock()
-        elif self.locked and self.state.remaining > 0 and not eff_parent_locked:
+        elif self.locked and self.state.remaining > 0 \
+                and not eff_parent_locked and not self._resting():
             # Remote add-time cleared the lock: the overlay is dismissed by
             # the UI thread when it next polls; here we just clear the flag.
             self.locked = False
@@ -517,8 +594,12 @@ class Agent:
         # The full-screen LockScreen runs in the user session (overlay.py);
         # if it is somehow dismissed, the re-lock loop below re-locks.
         if self.overlay is not None:
-            self.overlay.show_lock(self.try_parent_pin,
-                                   lockout_status=self.pin_lockout_status)
+            self.overlay.show_lock(
+                self.try_parent_pin,
+                lockout_status=self.pin_lockout_status,
+                rest_status=lambda: (self._resting(),
+                                     self._rest_remaining_seconds()),
+                on_rest_unlock=lambda: self.try_rest_unlock()[0])
 
     def relock_loop(self) -> None:
         """If Charlie unlocks with his own PIN while balance is 0, re-lock
@@ -596,6 +677,12 @@ class Agent:
         # PIN unlock overrides a panel forced lock locally (see
         # DayState.parent_lock_suppressed); the panel flag itself is
         # cleared by the parent pressing 解除锁定, which re-arms it.
+        if self._resting():
+            # Parent PIN overrides the forced rest.
+            self.state.rest_until_mono_ms = 0
+            self.state.streak_seconds = 0
+            self.state.rest_reminders_fired = ()
+            self.store.save(self.state)
         if self.state.parent_locked:
             self.state.parent_lock_suppressed = True
             self.state.suppressed_locked_at = self.state.parent_locked_at
@@ -713,6 +800,28 @@ class Agent:
                         != self.state.suppressed_locked_at):
                     # A newer panel lock than the one PIN suppressed.
                     self.state.parent_lock_suppressed = False
+            # Panel rest/reminder test triggers (verify the 90-min
+            # rule in seconds). Each stamp fires once.
+            rest_test_at = resp.get("rest_test_at")
+            if isinstance(rest_test_at, int) and \
+                    rest_test_at > self.state.last_rest_test_at:
+                self.state.last_rest_test_at = rest_test_at
+                if not self._resting():
+                    self.state.rest_until_mono_ms = (
+                        self.api.monotonic_ms() + REST_SECONDS * 1000)
+                    if self.is_charlie() and not self.parent_mode:
+                        self.do_lock()
+            reminder_test_at = resp.get("reminder_test_at")
+            if isinstance(reminder_test_at, int) and \
+                    reminder_test_at > self.state.last_reminder_test_at:
+                self.state.last_reminder_test_at = reminder_test_at
+                self._rest_reminder_minutes = 30
+                self._rest_reminder_at = time.monotonic()
+                if self.overlay is not None:
+                    try:
+                        self.overlay.show_rest_reminder(30)
+                    except Exception:
+                        pass
             self.store.save(self.state)
 
     def _warn(self, threshold_seconds: int) -> None:
@@ -732,7 +841,8 @@ class Agent:
         # "服务未响应"); Win+L + re-lock still enforce the lock.
         try:
             pipe_ok = self._pin_pipe.start(self.try_parent_pin,
-                                           self.pin_lockout_status)
+                                           self.pin_lockout_status,
+                                           self.try_rest_unlock)
         except Exception as exc:
             pipe_ok = False
             print(f"warning: PIN pipe server raised ({exc}); "

@@ -68,6 +68,10 @@
     <button id="addTimeBtn">应用</button>
     <button id="lockBtn" class="danger">立即锁定</button>
     <button id="unlockBtn" class="ghost">解除锁定</button>
+    <div style="margin-top:10px">
+      <button id="restTestBtn" class="ghost">测试强制休息（立即锁 10 分钟）</button>
+      <button id="reminderTestBtn" class="ghost">测试休息提醒</button>
+    </div>
     <div id="addTimeMsg" class="muted" style="margin-top:8px"></div>
     <p class="muted">正数加时间、负数减时间。「立即锁定」= 不管还剩多少时间，马上锁住查理的电脑（约 60 秒内生效）；「解除锁定」取消这个强制锁。时间归零时也会自动锁，那个不用手动。</p>
   </div>
@@ -221,6 +225,18 @@ $('pauseBtn').onclick = async () => {
     msg.textContent = target ? '已暂停。电脑约 60 秒内停止计时，不锁电脑；午夜自动恢复。' : '已恢复计时。电脑约 60 秒内继续计时。';
   } catch (e) { msg.textContent = '保存失败：' + e.message; }
 };
+$('restTestBtn').onclick = () => busy($('restTestBtn'), async () => {
+  const msg = $('addTimeMsg');
+  msg.textContent = '提交中…';
+  try { await api('/parent/rest-test', { method: 'POST', body: JSON.stringify({ kind: 'rest' }) }); msg.textContent = '已发出。查理账号约 15 秒内进入强制休息锁屏。'; }
+  catch (e) { msg.textContent = '失败：' + e.message; }
+});
+$('reminderTestBtn').onclick = () => busy($('reminderTestBtn'), async () => {
+  const msg = $('addTimeMsg');
+  msg.textContent = '提交中…';
+  try { await api('/parent/rest-test', { method: 'POST', body: JSON.stringify({ kind: 'reminder' }) }); msg.textContent = '已发出。查理账号右下角约 15 秒内弹出提醒。'; }
+  catch (e) { msg.textContent = '失败：' + e.message; }
+});
 $('unlockBtn').onclick = () => busy($('unlockBtn'), async () => {
   const msg = $('addTimeMsg');
   msg.textContent = '提交中…';

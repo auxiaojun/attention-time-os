@@ -690,7 +690,8 @@ class CountdownOverlay:
             except Exception:
                 pass
 
-    def show_lock(self, on_pin, lockout_status=None) -> None:
+    def show_lock(self, on_pin, lockout_status=None,
+                  rest_status=None, on_rest_unlock=None) -> None:
         """Open the full-screen lock window (in its own thread).
 
         ``lockout_status`` is a callable returning (locked, seconds_left),
@@ -706,6 +707,8 @@ class CountdownOverlay:
         if self._lock is not None and not self._lock.closed:
             return
         lock = LockScreen(on_pin, lockout_status=lockout_status,
+                          rest_status=rest_status,
+                          on_rest_unlock=on_rest_unlock,
                           on_close=lambda: setattr(self, "_lock", None))
         self._lock = lock
         threading.Thread(target=lock.run, daemon=True).start()
@@ -728,6 +731,23 @@ class CountdownOverlay:
             lock.root.after(0, lock.destroy)
         except Exception:
             pass
+
+    def show_rest_reminder(self, minutes: int) -> None:
+        """Bottom-right clear reminder: forced rest in X minutes
+        (30/20/10, user spec 2026-12-23). Auto-dismiss 30 s."""
+        top = tk.Toplevel(self.root)
+        top.title("休息提醒")
+        top.attributes("-topmost", True)
+        top.configure(bg="#7c2d12")
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        top.geometry(f"360x110+{sw - 380}+{sh - 190}")
+        tk.Label(top, text=f"离强制休息还有 {minutes} 分钟",
+                 fg="white", bg="#7c2d12",
+                 font=("Segoe UI", 17, "bold")).pack(pady=(16, 4))
+        tk.Label(top, text="请合理安排进度，休息 10 分钟后可解锁继续",
+                 fg="#fed7aa", bg="#7c2d12",
+                 font=("Segoe UI", 11)).pack()
+        top.after(30000, top.destroy)
 
     def warn(self, seconds: int) -> None:
         top = tk.Toplevel(self.root)
@@ -768,10 +788,13 @@ class LockScreen:
     the overlay can clear its reference to this screen.
     """
 
-    def __init__(self, on_pin, lockout_status=None, on_close=None):
+    def __init__(self, on_pin, lockout_status=None, on_close=None,
+                 rest_status=None, on_rest_unlock=None):
         self.on_pin = on_pin
         self.lockout_status = lockout_status
         self.on_close = on_close
+        self.rest_status = rest_status
+        self.on_rest_unlock = on_rest_unlock
         self.closed = False
         self._lockout_after_id = None
         self.root = tk.Tk()
@@ -802,10 +825,22 @@ class LockScreen:
             self._covers.append(cover)
         frame = tk.Frame(self.root, bg="#111827")
         frame.place(relx=0.5, rely=0.45, anchor="center")
-        tk.Label(frame, text="今天的时间用完了", fg="white", bg="#111827",
-                 font=("Segoe UI", 28, "bold")).pack(pady=12)
-        tk.Label(frame, text="电脑已锁定。明天 0 点自动恢复，或请家长加时 / 输入家长 PIN。",
-                 fg="#d1d5db", bg="#111827", font=("Segoe UI", 12)).pack(pady=8)
+        self.title_label = tk.Label(frame, text="今天的时间用完了", fg="white",
+                                    bg="#111827",
+                                    font=("Segoe UI", 28, "bold"))
+        self.title_label.pack(pady=12)
+        self.sub_label = tk.Label(
+            frame, text="电脑已锁定。明天 0 点自动恢复，或请家长加时 / 输入家长 PIN。",
+            fg="#d1d5db", bg="#111827", font=("Segoe UI", 12))
+        self.sub_label.pack(pady=8)
+        # Forced-rest unlock: disabled until the 10 min rest elapsed,
+        # then clickable (user spec 2026-12-23).
+        self.rest_btn = tk.Button(frame, text="休息好了，解锁继续",
+                                  command=self._rest_unlock,
+                                  font=("Segoe UI", 15, "bold"),
+                                  bg="#16a34a", fg="white",
+                                  state="disabled")
+        self.rest_btn.pack(pady=8)
         self.entry = tk.Entry(frame, show="•", font=("Segoe UI", 18), width=12,
                               justify="center")
         self.entry.pack(pady=12)
@@ -821,6 +856,49 @@ class LockScreen:
         tk.Label(frame, text=f"Attention Time OS v{APP_VERSION}",
                  fg="#6b7280", bg="#111827", font=("Segoe UI", 10)).pack(pady=12)
         self._refresh_lockout()
+        self._refresh_rest()
+
+    def _rest(self) -> tuple[bool, int]:
+        if self.rest_status is None:
+            return False, 0
+        try:
+            resting, remaining = self.rest_status()
+            return bool(resting), max(0, int(remaining))
+        except Exception:
+            return False, 0
+
+    def _refresh_rest(self) -> None:
+        resting, remaining = self._rest()
+        if resting:
+            self.title_label.config(text="休息时间")
+            if remaining > 0:
+                self.sub_label.config(
+                    text=f"已连续使用 1.5 小时，强制休息。还剩 "
+                         f"{remaining // 60} 分 {remaining % 60:02d} 秒，"
+                         f"到时下方按钮可点。家长可输 PIN 提前解锁。")
+                self.rest_btn.config(state="disabled")
+            else:
+                self.sub_label.config(text="休息结束，点下方按钮解锁继续。")
+                self.rest_btn.config(state="normal")
+        else:
+            self.rest_btn.config(state="disabled")
+        if not self.closed:
+            try:
+                self.root.after(1000, self._refresh_rest)
+            except Exception:
+                pass
+
+    def _rest_unlock(self) -> None:
+        if self.on_rest_unlock is None:
+            return
+        try:
+            granted = self.on_rest_unlock()
+        except Exception:
+            granted = False
+        if granted is True or granted == "granted":
+            self.destroy()
+        else:
+            self._refresh_rest()
 
     def _lockout(self) -> tuple[bool, int]:
         """Current lockout state, or (False, 0) if unavailable / not locked."""

@@ -28,7 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from display_state import default_display_state_path, monotonic_ms
 from overlay import CountdownOverlay, start_display_power_watcher
-from pin_pipe import query_lockout_status_via_pipe, verify_pin_via_pipe
+from pin_pipe import (query_lockout_status_via_pipe,
+                      rest_unlock_via_pipe, verify_pin_via_pipe)
 from service_status import (default_lock_path, default_lock_ui_path,
                             default_status_path, load_lock_marker,
                             load_service_status, lock_is_active,
@@ -102,6 +103,15 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             overlay.set_remaining(status["remaining_seconds"],
                                   status["paused"],
                                   status.get("parent_mode", False))
+            # Forced-rest reminder (30/20/10 min): status carries the
+            # minutes for 30 s; toast once per new value.
+            reminder = status.get("rest_reminder_minutes", 0)
+            if reminder and reminder != getattr(
+                    overlay, "_last_rest_reminder", 0):
+                overlay._last_rest_reminder = reminder
+                overlay.show_rest_reminder(reminder)
+            elif not reminder:
+                overlay._last_rest_reminder = 0
         else:
             overlay.set_unknown()
     except Exception:
@@ -115,8 +125,21 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             if getattr(overlay, "cover_shown", False):
                 overlay.dismiss_black_cover()
             if not overlay.lock_shown:
+                def _rest_status():
+                    st = load_service_status(status_path)
+                    if st is None:
+                        return False, 0
+                    return (bool(st.get("resting")),
+                            int(st.get("rest_remaining_seconds", 0)))
+
+                def _rest_unlock():
+                    reply = rest_unlock_via_pipe()
+                    return bool(reply and reply.get("result") == "granted")
+
                 overlay.show_lock(pin_attempt_fn,
-                                  lockout_status=lockout_status_fn)
+                                  lockout_status=lockout_status_fn,
+                                  rest_status=_rest_status,
+                                  on_rest_unlock=_rest_unlock)
         elif overlay.lock_shown:
             overlay.dismiss_lock()
     except Exception:

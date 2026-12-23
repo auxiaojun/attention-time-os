@@ -362,22 +362,27 @@ interface PoolState {
   // "a new lock pressed afterwards" (live bug 2026-12-23: PIN
   // suppression swallowed every later panel lock).
   locked_at: number;
+  rest_test_at: number;
+  reminder_test_at: number;
   paused: boolean;  // parent paused metering today (computer stays usable)
 }
 
 async function poolState(env: Env, date: string): Promise<PoolState> {
   await ensurePoolRow(env, date);
-  let pool: { base_minutes: number; locked: number; locked_at?: number } | null;
+  let pool: { base_minutes: number; locked: number; locked_at?: number;
+              rest_test_at?: number; reminder_test_at?: number } | null;
   try {
     pool = await env.DB.prepare(
-      "SELECT base_minutes, locked, locked_at FROM daily_pool WHERE date = ?",
-    ).bind(date).first<{ base_minutes: number; locked: number; locked_at: number }>();
+      "SELECT base_minutes, locked, locked_at, rest_test_at, reminder_test_at FROM daily_pool WHERE date = ?",
+    ).bind(date).first<{ base_minutes: number; locked: number; locked_at: number; rest_test_at: number; reminder_test_at: number }>();
   } catch {
-    try {
-      await env.DB.prepare(
-        "ALTER TABLE daily_pool ADD COLUMN locked_at INTEGER DEFAULT 0",
-      ).run();
-    } catch { /* column may already exist */ }
+    for (const col of ["locked_at", "rest_test_at", "reminder_test_at"]) {
+      try {
+        await env.DB.prepare(
+          `ALTER TABLE daily_pool ADD COLUMN ${col} INTEGER DEFAULT 0`,
+        ).run();
+      } catch { /* column may already exist */ }
+    }
     pool = await env.DB.prepare(
       "SELECT base_minutes, locked FROM daily_pool WHERE date = ?",
     ).bind(date).first<{ base_minutes: number; locked: number }>();
@@ -397,6 +402,8 @@ async function poolState(env: Env, date: string): Promise<PoolState> {
     consumed_seconds: consumed, remaining_seconds: remaining,
     locked: (pool?.locked ?? 0) === 1,
     locked_at: pool?.locked_at ?? 0,
+    rest_test_at: pool?.rest_test_at ?? 0,
+    reminder_test_at: pool?.reminder_test_at ?? 0,
     paused: await getPaused(env, date),
   };
 }
@@ -490,6 +497,8 @@ export default {
           ok: true, date, remaining_seconds: fresh.remaining_seconds,
           consumed_seconds: fresh.consumed_seconds, locked: fresh.locked,
           locked_at: fresh.locked_at,
+          rest_test_at: fresh.rest_test_at,
+          reminder_test_at: fresh.reminder_test_at,
           paused: fresh.paused,
           lease_id: leaseId, lease_remaining_seconds: leaseRemaining,
           lease_expires_at: leaseExpiresAt,
@@ -529,6 +538,23 @@ export default {
           "INSERT INTO parent_actions (date, action, detail, actor, created_at) VALUES (?, ?, ?, 'parent', ?)",
         ).bind(d, body.locked ? "lock" : "unlock", "", nowSec).run();
         return json({ ok: true, ...(await poolState(env, d)) });
+      }
+
+      // ---- POST /parent/rest-test {kind: "rest"|"reminder"} ----
+      // Parent-triggered test of the forced-rest lock / reminder
+      // toast, so the 90-minute rule can be verified in seconds.
+      if (path === "/parent/rest-test" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const body = await req.json() as { kind?: string };
+        const d = todayNY(now);
+        await ensurePoolRow(env, d);
+        await poolState(env, d);  // self-heal columns
+        const col = body.kind === "reminder"
+          ? "reminder_test_at" : "rest_test_at";
+        await env.DB.prepare(
+          `UPDATE daily_pool SET ${col} = ? WHERE date = ?`)
+          .bind(nowSec, d).run();
+        return json({ ok: true, kind: body.kind ?? "rest" });
       }
 
       // ---- POST /parent/pause { paused } ----

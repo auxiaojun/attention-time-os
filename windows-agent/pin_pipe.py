@@ -69,6 +69,13 @@ def build_pin_request(pin: str) -> bytes:
                        sort_keys=True) + "\n").encode()
 
 
+def build_rest_unlock_request() -> bytes:
+    """Encode a forced-rest unlock request (no PIN; the service only
+    grants it once the 10-minute rest has actually elapsed)."""
+    return (json.dumps({"action": "rest_unlock"},
+                       sort_keys=True) + "\n").encode()
+
+
 def build_lockout_request() -> bytes:
     """Encode a lockout-status query."""
     return (json.dumps({"action": "lockout_status"},
@@ -93,6 +100,10 @@ def parse_pin_request(data: bytes) -> dict | None:
         if set(obj.keys()) != {"action"}:
             return None
         return {"action": "lockout_status"}
+    if action == "rest_unlock":
+        if set(obj.keys()) != {"action"}:
+            return None
+        return {"action": "rest_unlock"}
     if action == "verify":
         if set(obj.keys()) != {"action", "pin"}:
             return None
@@ -148,7 +159,8 @@ def decide_pin_reply(verified: bool, locked: bool,
     return {"result": "denied", "lockout_seconds": 0, "locked": False}
 
 
-def handle_pin_request(data: bytes, verify_fn, lockout_status_fn) -> bytes:
+def handle_pin_request(data: bytes, verify_fn, lockout_status_fn,
+                       rest_unlock_fn=None) -> bytes:
     """Serve one request (server side). ``verify_fn(pin) -> bool`` is
     the choke point (Agent.try_parent_pin: PBKDF2 + lockout).
     ``lockout_status_fn() -> (locked: bool, seconds: int)``.
@@ -162,6 +174,16 @@ def handle_pin_request(data: bytes, verify_fn, lockout_status_fn) -> bytes:
     req = parse_pin_request(data)
     if req is None:
         return build_pin_reply("denied")
+    if req["action"] == "rest_unlock":
+        if rest_unlock_fn is None:
+            return build_pin_reply("denied")
+        try:
+            granted, rest_left = rest_unlock_fn()
+        except Exception:
+            granted, rest_left = False, 0
+        if granted:
+            return build_pin_reply("granted")
+        return build_pin_reply("denied", max(0, int(rest_left)), True)
     if req["action"] == "lockout_status":
         try:
             locked, seconds = lockout_status_fn()
@@ -265,12 +287,13 @@ class PinPipeServer:
         self._verify_fn = None
         self._lockout_status_fn = None
 
-    def start(self, verify_fn, lockout_status_fn) -> bool:
+    def start(self, verify_fn, lockout_status_fn, rest_unlock_fn=None) -> bool:
         import os
         if os.name != "nt":
             return False
         self._verify_fn = verify_fn
         self._lockout_status_fn = lockout_status_fn
+        self._rest_unlock_fn = rest_unlock_fn
         self._stop.clear()
         self._thread = threading.Thread(target=self._serve, daemon=True,
                                         name="pin-pipe-server")
@@ -387,7 +410,8 @@ class PinPipeServer:
                         break
                     raw += buf.raw[:read.value]
                 result["reply"] = handle_pin_request(
-                    raw, self._verify_fn, self._lockout_status_fn)
+                    raw, self._verify_fn, self._lockout_status_fn,
+                    getattr(self, "_rest_unlock_fn", None))
             except Exception:
                 result["reply"] = None
 
@@ -495,3 +519,16 @@ def query_lockout_status_via_pipe(pipe_name: str = PIPE_NAME,
     if reply is None or reply["result"] != "lockout_status":
         return None
     return reply["locked"], reply["lockout_seconds"]
+
+
+def rest_unlock_via_pipe(pipe_name: str = PIPE_NAME,
+                         timeout_s: float = 5.0) -> dict | None:
+    """Ask the service to end the forced rest (granted only after the
+    rest elapsed). Returns parsed reply or None if pipe unavailable."""
+    try:
+        raw = _pipe_roundtrip(build_rest_unlock_request(), pipe_name, timeout_s)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    return parse_pin_reply(raw)

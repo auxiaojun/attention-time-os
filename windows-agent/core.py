@@ -426,6 +426,14 @@ class DayState:
     # (live bug 2026-12-23: later panel locks did nothing).
     parent_locked_at: int = 0
     suppressed_locked_at: int = 0
+    # Forced rest (2026-12-23 user spec): after 90 min continuous
+    # counted screen time, lock 10 min; unlock button enables when
+    # the rest ends. Reminders at 30/20/10 min before the rest.
+    streak_seconds: int = 0
+    rest_until_mono_ms: int = 0
+    rest_reminders_fired: tuple[int, ...] = ()
+    last_rest_test_at: int = 0
+    last_reminder_test_at: int = 0
     warnings_fired: tuple[int, ...] = ()
     # Paused by the parent in the panel (POST /parent/pause): metering
     # stops but the computer stays usable — this is NOT a lock. Per-day:
@@ -462,3 +470,12 @@ class DayState:
     def spendable(self) -> int:
         """Seconds the device may still spend right now (pool AND lease)."""
         return min(self.remaining, self.lease_remaining_seconds)
+
+
+# Forced-rest rule (user spec 2026-12-23).
+REST_AFTER_SECONDS = 90 * 60
+REST_SECONDS = 10 * 60
+REST_REMINDER_MINUTES = (30, 20, 10)
+# A real break of this long (screen off / paused / away) resets the
+# continuous-use streak, same as completing the forced rest.
+REST_BREAK_RESET_SECONDS = 10 * 60
