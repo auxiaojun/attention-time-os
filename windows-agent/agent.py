@@ -424,7 +424,17 @@ class Agent:
             pass
 
     def _resting(self) -> bool:
-        return self.state.rest_until_mono_ms > 0
+        if self.state.rest_until_mono_ms <= 0:
+            return False
+        # Persisted across reboot: monotonic clock resets, so a
+        # rest_until further out than a full rest is stale — clear it
+        # instead of resting for hours (live bug 2026-12-23).
+        if self.state.rest_until_mono_ms - self.api.monotonic_ms() \
+                > REST_SECONDS * 1000:
+            self.state.rest_until_mono_ms = 0
+            self.state.streak_seconds = 0
+            return False
+        return True
 
     def _rest_remaining_seconds(self) -> int:
         if not self._resting():
@@ -559,7 +569,11 @@ class Agent:
             and self.state.parent_locked_at
             == self.state.suppressed_locked_at))
         if self._resting() and charlie and not self.parent_mode:
-            self.do_lock()
+            # Rest still running: disconnect. Rest expired: only the
+            # lock screen (button now clickable) — disconnecting here
+            # made login loop forever, Charlie could never click
+            # 休息好了 (live bug 2026-12-23 evening).
+            self.do_lock(disconnect=self._rest_remaining_seconds() > 0)
         elif should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
@@ -583,11 +597,12 @@ class Agent:
             except Exception:
                 pass
 
-    def do_lock(self) -> None:
+    def do_lock(self, disconnect: bool = True) -> None:
         if self.locked:
             return
         self.locked = True
-        self.api.lock_workstation()
+        if disconnect:
+            self.api.lock_workstation()
         # Publish the lock signal immediately (the next tick rewrites it
         # anyway): the production overlay shows the LockScreen within ~1 s.
         self._write_status()
@@ -623,6 +638,8 @@ class Agent:
         """
         if not self.locked or not self.is_charlie():
             return False
+        if self._resting() and self._rest_remaining_seconds() == 0:
+            return False  # waiting for the 休息好了 button click
         if self.api.is_workstation_locked() or self.parent_mode:
             return False
         return not self._lock_ui_fresh()
