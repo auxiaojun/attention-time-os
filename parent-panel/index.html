@@ -146,13 +146,14 @@ async function refresh() {
     if (d.settings.charlie_username) $('charlieUsername').value = d.settings.charlie_username;
     if (Array.isArray(d.settings.parent_usernames)) $('parentUsernames').value = d.settings.parent_usernames.join(', ');
   }
+  const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const usedById = Object.fromEntries((d.per_device||[]).map(x => [x.device_id, x.s]));
   $('devicesBody').innerHTML = (d.devices||[]).map(x =>
-    `<tr><td>${x.label || x.device_id}</td><td>${x.platform}</td><td>${x.agent_version ? 'v' + x.agent_version : '未知（旧版）'}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="5">暂无设备</td></tr>';
+    `<tr><td>${esc(x.label || x.device_id)}</td><td>${esc(x.platform)}</td><td>${x.agent_version ? 'v' + x.agent_version : '未知（旧版）'}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="5">暂无设备</td></tr>';
   $('whitelistBody').innerHTML = (d.whitelist||[]).map(x =>
-    `<tr><td>${x.device_id}</td><td>${x.app_label || x.app_id}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
+    `<tr><td>${esc(x.device_id)}</td><td>${esc(x.app_label || x.app_id)}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
   $('actionsBody').innerHTML = (d.recent_actions||[]).map(x =>
-    `<tr><td>${x.action}</td><td>${x.detail||''}</td><td>${new Date(x.created_at*1000).toLocaleTimeString()}</td></tr>`).join('') || '<tr><td>无记录</td></tr>';
+    `<tr><td>${esc(x.action)}</td><td>${esc(x.detail||'')}</td><td>${new Date(x.created_at*1000).toLocaleTimeString()}</td></tr>`).join('') || '<tr><td>无记录</td></tr>';
   return d;
 }
 $('loginBtn').onclick = async () => {

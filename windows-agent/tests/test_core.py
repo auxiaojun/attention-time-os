@@ -1129,10 +1129,10 @@ class TestAgentDisplay(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     """APP_VERSION (version.py) is the single source of truth: every
     build must be identifiable on the running app (overlay, installer,
-    panel). This batch is 0.8.7."""
+    panel). This batch is 0.9.2."""
 
     def test_version_is_0_2_3_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.8.7")
+        self.assertEqual(APP_VERSION, "0.9.2")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1164,12 +1164,12 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.8.7")
+        self.assertEqual(captured.get("agent_version"), "0.9.2")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)
 
     def test_heartbeat_carries_gate_diagnostics(self):
-        # v0.8.7: sync() must attach what the metering gates see, so a
+        # v0.9.2: sync() must attach what the metering gates see, so a
         # frozen countdown is diagnosable from the server.
         import tempfile
         from agent import Agent

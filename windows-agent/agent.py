@@ -681,9 +681,16 @@ class Agent:
                        "家长已锁定电脑" if self.state.remaining > 0
                        else "今天的时间用完了"))
 
-    def _pipe_display_report(self, display_on: bool) -> bool:
+    def _pipe_display_report(self, display_on: bool,
+                             lock_ui_up: bool = False) -> bool:
         self._pipe_display_on = bool(display_on)
         self._pipe_display_at = time.monotonic()
+        if lock_ui_up:
+            self._pipe_lock_ui_up = True
+            self._pipe_lock_ui_at = time.monotonic()
+        elif time.monotonic() - getattr(
+                self, "_pipe_lock_ui_at", 0) >= 5:
+            self._pipe_lock_ui_up = False
         return True
 
     def relock_loop(self) -> None:
@@ -722,12 +729,10 @@ class Agent:
         """True while the overlay reports the LockScreen is up (fresh
         heartbeat, <=3 s old). Any read failure counts as not fresh:
         a dead overlay must not pause the re-lock."""
-        try:
-            return lock_ui_is_fresh(
-                load_lock_ui_heartbeat(self.lock_ui_path),
-                self.api.monotonic_ms())
-        except Exception:
-            return False
+        # Authenticated pipe report only; forgeable file ignored.
+        return bool(getattr(self, "_pipe_lock_ui_up", False)) and \
+            time.monotonic() - getattr(
+                self, "_pipe_lock_ui_at", 0) < 5
 
     def pin_lockout_status(self) -> tuple[bool, int]:
         """(is_locked_out, seconds_remaining) for the overlay LockScreen.
@@ -824,7 +829,7 @@ class Agent:
                 sent_used = self._used_since_sync
                 sent_lease_id = self.state.lease_id
             resp = self.client.heartbeat(
-                sent_used, self.api.display_on(),
+                sent_used, bool(getattr(self, '_pipe_display_on', True)) if time.monotonic() - getattr(self, '_pipe_display_at', 0) < 10 else True,
                 self.api.monotonic_ms(), sent_lease_id, diag=diag)
         except Exception:
             return  # offline/bad response: lease enforcement continues

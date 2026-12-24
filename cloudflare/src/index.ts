@@ -449,7 +449,7 @@ export default {
         };
         const deviceId = body.device_id ?? "";
         if (!(await requireDevice(env, req, deviceId))) return err("unauthorized", 401);
-        const used = Math.max(0, Math.floor(body.used_seconds ?? 0));
+        const used = Math.min(3600, Math.max(0, Math.floor(body.used_seconds ?? 0)));
         const state = await poolState(env, date);
         const leaseMinutes = Number(env.LEASE_MINUTES ?? 30);
         const heartbeatSec = Number(env.HEARTBEAT_INTERVAL_SECONDS ?? 60);

@@ -29,7 +29,7 @@ const db = {
             return null;
           },
           async run() {
-            if (sql.includes("INSERT INTO pin_settings")) { pinStore = { pin_salt_hex: args[0], pin_hash_hex: args[1] }; return { meta: {} }; }
+            if (sql.includes("INSERT INTO pin_settings")) { pinStore = { pin_salt_hex: args[0], pin_hash_hex: args[1], updated_at: args[2] }; return { meta: {} }; }
             if (sql.includes("INSERT INTO parent_actions")) { actions.push(args[1]); return { meta: {} }; }
             if (sql.includes("INSERT INTO leases")) { leaseSeq += 1; return { meta: { last_row_id: leaseSeq } }; }
             return { meta: {} };

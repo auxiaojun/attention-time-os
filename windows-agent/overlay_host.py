@@ -97,15 +97,6 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
     if lockout_status_fn is None:
         lockout_status_fn = lockout_status_via_pipe
     try:
-        import threading as _th
-        if watcher is not None:
-            if watcher._is_foreground_session():
-                _th.Thread(target=report_display_via_pipe,
-                           args=(watcher.display_on,),
-                           kwargs={"timeout_s": 0.3}, daemon=True).start()
-    except Exception:
-        pass
-    try:
         status = load_service_status(status_path)
     except Exception:
         status = None
@@ -191,6 +182,17 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                                     now_mono_ms=now_mono_ms)
         except Exception:
             pass
+    try:
+        import threading as _th
+        if watcher is None or watcher._is_foreground_session():
+            if True:
+                _th.Thread(target=report_display_via_pipe,
+                           args=(watcher.display_on if watcher else True,
+                                 bool(getattr(overlay, "lock_shown",
+                                              False))),
+                           kwargs={"timeout_s": 0.3}, daemon=True).start()
+    except Exception:
+        pass
 
 
 _mutex_handle = None

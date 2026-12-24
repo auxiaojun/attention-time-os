@@ -32,7 +32,7 @@ from service_status import (STATUS_KEYS, default_lock_path,
 
 def _status_kwargs(**over):
     kw = {"remaining_seconds": 1800, "paused": False, "locked": False,
-          "date": "2026-12-06", "agent_version": "0.8.7",
+          "date": "2026-12-06", "agent_version": "0.9.2",
           "now_mono_ms": 100_000}
     kw.update(over)
     return kw
@@ -50,7 +50,7 @@ class TestServiceStatusFile(unittest.TestCase):
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertEqual(st["date"], "2026-12-06")
-        self.assertEqual(st["agent_version"], "0.8.7")
+        self.assertEqual(st["agent_version"], "0.9.2")
         self.assertEqual(st["monotonic_ms"], 100_000)
 
     def test_no_sensitive_keys_ever_written(self):
@@ -296,7 +296,7 @@ class TestAgentWritesStatusAndLock(unittest.TestCase):
         self.assertIsNotNone(st)
         self.assertEqual(st["remaining_seconds"], agent.state.remaining)
         self.assertEqual(st["date"], agent.state.date)
-        self.assertEqual(st["agent_version"], "0.8.7")
+        self.assertEqual(st["agent_version"], "0.9.2")
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertTrue(status_is_fresh(st, agent.api.monotonic_ms()))
@@ -616,17 +616,15 @@ class TestAgentRelockGate(unittest.TestCase):
     def test_paused_while_lock_screen_up(self):
         tmp = tempfile.mkdtemp()
         agent = self._make_agent(tmp)
-        write_lock_ui_heartbeat(agent.lock_ui_path, shown=True,
-                                now_mono_ms=1000)
+        agent._pipe_display_report(True, lock_ui_up=True)
         self.assertFalse(agent._should_relock())
 
     def test_resumes_when_heartbeat_goes_stale(self):
         tmp = tempfile.mkdtemp()
         agent = self._make_agent(tmp)
-        write_lock_ui_heartbeat(agent.lock_ui_path, shown=True,
-                                now_mono_ms=1000)
+        agent._pipe_display_report(True, lock_ui_up=True)
         self.assertFalse(agent._should_relock())
-        agent.api.advance(4000)  # overlay dead ~4 s: heartbeat stale
+        agent._pipe_lock_ui_at -= 6  # overlay dead ~4 s: stale
         self.assertTrue(agent._should_relock())
 
     def test_resumes_when_lock_screen_dismissed(self):

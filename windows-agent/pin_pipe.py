@@ -52,7 +52,7 @@ PIPE_NAME = r"\\.\pipe\AttentionTimeOS"
 PIPE_SDDL = "D:(A;;GRGW;;;BU)(A;;GA;;;SY)(A;;GA;;;BA)"
 
 MAX_REQUEST_BYTES = 1024
-CONNECTION_TIMEOUT_S = 10.0  # a connected-but-silent client is aborted
+CONNECTION_TIMEOUT_S = 2.0  # a connected-but-silent client is aborted
 
 _PIN_RE = _re.compile(r"^[0-9]{4,8}$")  # ASCII digits only (cf. core)
 
@@ -105,12 +105,17 @@ def parse_pin_request(data: bytes) -> dict | None:
             return None
         return {"action": "rest_unlock"}
     if action == "display_report":
-        if set(obj.keys()) != {"action", "display_on"}:
+        if set(obj.keys()) not in ({"action", "display_on"},
+                                   {"action", "display_on",
+                                    "lock_ui_up"}):
             return None
         if not isinstance(obj.get("display_on"), bool):
             return None
+        if not isinstance(obj.get("lock_ui_up", False), bool):
+            return None
         return {"action": "display_report",
-                "display_on": obj["display_on"]}
+                "display_on": obj["display_on"],
+                "lock_ui_up": obj.get("lock_ui_up", False)}
     if action == "verify":
         if set(obj.keys()) != {"action", "pin"}:
             return None
@@ -185,7 +190,7 @@ def handle_pin_request(data: bytes, verify_fn, lockout_status_fn,
         if display_report_fn is None:
             return build_pin_reply("denied")
         try:
-            ok = display_report_fn(req["display_on"])
+            ok = display_report_fn(req["display_on"], req.get("lock_ui_up", False))
         except Exception:
             ok = False
         return build_pin_reply("granted" if ok else "denied")
@@ -593,14 +598,15 @@ def rest_unlock_via_pipe(pipe_name: str = PIPE_NAME,
     return parse_pin_reply(raw)
 
 
-def report_display_via_pipe(display_on: bool,
+def report_display_via_pipe(display_on: bool, lock_ui_up: bool = False,
                             pipe_name: str = PIPE_NAME,
                             timeout_s: float = 2.0) -> bool:
     """Overlay -> service display report over the pipe (replaces
     unauthenticated display_state.json as the trusted channel)."""
     try:
         req = (json.dumps({"action": "display_report",
-                           "display_on": bool(display_on)}) + "\n").encode()
+                           "display_on": bool(display_on),
+                           "lock_ui_up": bool(lock_ui_up)}) + "\n").encode()
         raw = _pipe_roundtrip(req, pipe_name, timeout_s)
         if not raw:
             return False
