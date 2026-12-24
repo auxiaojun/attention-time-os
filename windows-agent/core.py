@@ -434,6 +434,7 @@ class DayState:
     rest_reminders_fired: tuple[int, ...] = ()
     last_rest_test_at: int = 0
     last_reminder_test_at: int = 0
+    last_emergency_at: int = 0
     warnings_fired: tuple[int, ...] = ()
     # Paused by the parent in the panel (POST /parent/pause): metering
     # stops but the computer stays usable — this is NOT a lock. Per-day:

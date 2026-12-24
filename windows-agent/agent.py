@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import secrets
 import sys
 import threading
@@ -824,6 +825,29 @@ class Agent:
                 if self.overlay is not None:
                     try:
                         self.overlay.show_rest_reminder(30)
+                    except Exception:
+                        pass
+            # Emergency reset (panel button, user 2026-12-23): clear
+            # rest/lock state and kill overlay processes in every
+            # session — remote recovery when Charlie's login flashes
+            # 时间用完了 despite remaining time.
+            emergency_at = resp.get("emergency_at")
+            if isinstance(emergency_at, int) and \
+                    emergency_at > self.state.last_emergency_at:
+                self.state.last_emergency_at = emergency_at
+                self.state.rest_until_mono_ms = 0
+                self.state.streak_seconds = 0
+                self.state.rest_reminders_fired = ()
+                self.state.parent_locked = False
+                self.state.parent_lock_suppressed = False
+                self.locked = False
+                self._write_lock_marker()
+                if os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/IM",
+                             "AttentionTimeOverlay.exe", "/F"],
+                            capture_output=True, timeout=10)
                     except Exception:
                         pass
             self.store.save(self.state)
