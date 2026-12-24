@@ -715,6 +715,10 @@ class Agent:
                 "paused": self.state.paused,
                 "remaining_seconds": self.state.remaining,
                 "consumed_seconds": self.state.consumed_seconds,
+                "resting": self._resting(),
+                "rest_remaining_seconds": self._rest_remaining_seconds(),
+                "streak_seconds": self.state.streak_seconds,
+                "lease_remaining_seconds": self.state.lease_remaining_seconds,
             })
             resp = self.client.heartbeat(
                 self._used_since_sync, self.api.display_on(),

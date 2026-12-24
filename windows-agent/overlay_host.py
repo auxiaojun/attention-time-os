@@ -157,10 +157,27 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             pass
 
 
+_mutex_handle = None
+
+
+def _acquire_single_instance() -> bool:
+    global _mutex_handle
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        _mutex_handle = kernel32.CreateMutexW(
+            None, False, "Local\\AttentionTimeOS-Overlay")
+        return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
 def main() -> int:
     if os.name != "nt":
         print("overlay_host.py runs on Windows only.", file=sys.stderr)
         return 1
+    if not _acquire_single_instance():
+        return 0  # another overlay already runs in this session
     api = WinApi()
     # The display-power watcher is what makes 熄屏听 actually pause
     # metering: it reports GUID_CONSOLE_DISPLAY_STATE changes to the
