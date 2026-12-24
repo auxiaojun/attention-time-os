@@ -219,7 +219,8 @@ def lease_to_issue(remaining: int, lease_minutes: int = LEASE_MINUTES) -> int:
 
 def should_lock(remaining: int, lease_remaining: int, parent_locked: bool,
                 is_charlie: bool, display_on: bool,
-                lease_issued: bool = True, paused: bool = False) -> bool:
+                lease_issued: bool = True, paused: bool = False,
+                parent_mode: bool = False) -> bool:
     """Lock iff Charlie is the active user and there is no spendable time.
     Parent sessions never lock. Note: display state does NOT suppress
     the lock — at 0 the machine locks even with the screen off (Win+L
@@ -236,7 +237,7 @@ def should_lock(remaining: int, lease_remaining: int, parent_locked: bool,
     to lock for — EXCEPT a parent forced lock (parent_locked), which
     still locks. Pausing never unlocks a machine that is already locked.
     """
-    if not is_charlie:
+    if not is_charlie or parent_mode:
         return False
     if parent_locked:
         return True
@@ -378,6 +379,12 @@ def pin_lockout_remaining(state: "DayState", now_mono_ms: int) -> tuple[bool, in
     remaining_ms = until - now_mono_ms
     if remaining_ms <= 0:
         return False, 0
+    # Reboot trap (review 2026-12-24): monotonic resets at reboot, so a
+    # lockout stamped at 20 days uptime would reject the correct PIN
+    # for 20 days after reboot. Cap at the max lockout duration.
+    if remaining_ms > 30 * 60 * 1000:
+        state.pin_lockout_until_mono_ms = now_mono_ms + 30 * 60 * 1000
+        remaining_ms = 30 * 60 * 1000
     return True, (remaining_ms + 999) // 1000
 
 
@@ -443,6 +450,7 @@ class DayState:
     # Persisted in state.bin: offline, the agent keeps the last-known
     # paused state until the next heartbeat.
     paused: bool = False
+    stopped: bool = False  # permanent stop, survives midnight
     # Last-known server username mapping (offline fallback). The pool is
     # NOT tied to these names — changing them never resets consumed_seconds.
     charlie_username: str = "charlie"

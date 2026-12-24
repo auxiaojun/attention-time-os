@@ -164,7 +164,7 @@ class SyncClient:
                      "X-Device-Token": self.device_token},
             method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
+            return json.loads(resp.read(262145))
 
     def heartbeat(self, used_seconds: int, display_on: bool,
                   monotonic_ms: int, lease_id: int | None,
@@ -223,6 +223,7 @@ class Agent:
         # Named-pipe PIN server (production LockScreen -> try_parent_pin).
         # Started in run(); a start failure only disables pipe unlock —
         # Win+L + re-lock still enforce the lock.
+        self._state_lock = threading.RLock()
         self._pin_pipe = PinPipeServer()
         # Safe Mode detection (GetSystemMetrics SM_CLEANBOOT), read once at
         # startup. In Safe Mode the first-heartbeat lease grace is removed
@@ -254,7 +255,13 @@ class Agent:
                         anchor_date=self.state.anchor_date,
                         anchor_server_unix=self.state.anchor_server_unix,
                         anchor_monotonic_ms=self.state.anchor_monotonic_ms,
-                        paused=False,
+                        paused=self.state.stopped,
+                        stopped=self.state.stopped,
+                        lease_id=self.state.lease_id or "local",
+                        lease_remaining_seconds=max(
+                            self.state.lease_remaining_seconds,
+                            min(1800, base_limit_seconds_for_date(date))),
+                        last_emergency_at=self.state.last_emergency_at,
                         pin_failed_attempts=self.state.pin_failed_attempts,
                         pin_lockout_until_mono_ms=self.state.pin_lockout_until_mono_ms,
                         pin_lockout_level=self.state.pin_lockout_level,
@@ -390,6 +397,15 @@ class Agent:
                   "keeping the old PIN, will retry on the next heartbeat",
                   file=sys.stderr)
             return False
+        # Panel-changed PIN is the recovery path: clear lockout only
+        # after the new PIN is persisted (round 10 regression fix).
+        self.state.pin_failed_attempts = 0
+        self.state.pin_lockout_until_mono_ms = 0
+        self.state.pin_lockout_level = 0
+        try:
+            self.store.save(self.state)
+        except Exception:
+            pass
         return True
 
     def _write_status(self) -> None:
@@ -410,7 +426,8 @@ class Agent:
                 resting=self._resting(),
                 rest_remaining_seconds=self._rest_remaining_seconds(),
                 rest_reminder_minutes=getattr(
-                    self, "_rest_reminder_minutes", 0))
+                    self, "_rest_reminder_minutes", 0),
+                warn_minutes=getattr(self, "_warn_minutes", 0))
         except Exception:
             pass
 
@@ -418,8 +435,10 @@ class Agent:
         """Publish the lock signal for the production overlay. Same
         best-effort rule as _write_status."""
         try:
-            write_lock_marker(self.lock_path, locked=self.locked,
-                              now_mono_ms=self.api.monotonic_ms())
+            write_lock_marker(
+                self.lock_path,
+                locked=self.locked and self.is_charlie(),
+                now_mono_ms=self.api.monotonic_ms())
         except Exception:
             pass
 
@@ -443,6 +462,10 @@ class Agent:
         return max(0, (left_ms + 999) // 1000)
 
     def try_rest_unlock(self):
+        with self._state_lock:
+            return self._try_rest_unlock_locked()
+
+    def _try_rest_unlock_locked(self):
         """Forced-rest unlock button. Granted only once the 10-minute
         rest elapsed; then streak resets and metering resumes (unless
         another lock reason still applies). Returns (granted, left_s)."""
@@ -472,6 +495,10 @@ class Agent:
         return self.api.active_username().lower() == self.charlie
 
     def tick(self) -> None:
+        with self._state_lock:
+            self._tick_locked()
+
+    def _tick_locked(self) -> None:
         """One 1-second metering tick. Pure logic except for winapi reads."""
         # Day rollover at NY midnight — by MONOTONIC estimate only.
         # The wall clock is never allowed to grant a day: if it disagrees
@@ -504,9 +531,21 @@ class Agent:
             # mode on that lock would re-lock before the parent even
             # logs in. Only a lock AFTER an unlocked desktop ends it.
             if (ws_locked and self._parent_mode_seen_unlocked) or \
-                    idle >= PARENT_MODE_IDLE_TIMEOUT_SECONDS:
+                    (PARENT_MODE_IDLE_TIMEOUT_SECONDS <= idle < 10**6) or \
+                    time.monotonic() - self.parent_mode_since >= 600:
                 self.end_parent_mode()
-        display_on = self.api.display_on()
+        # Display判定: only authenticated pipe report + workstation
+        # lock. Forgeable file channel never decides; pipe expired
+        # (overlay killed) fail-closed = display ON.
+        try:
+            _locked_ws = bool(self.api.is_workstation_locked())
+        except Exception:
+            _locked_ws = False
+        if time.monotonic() - getattr(self, "_pipe_display_at", 0) < 10:
+            display_on = (not _locked_ws) and bool(
+                getattr(self, "_pipe_display_on", True))
+        else:
+            display_on = not _locked_ws
         charlie = self.is_charlie()
         prev_remaining = self.state.remaining  # before this tick's spend
         # Paused (parent pressed Pause in the panel): metering stops, the
@@ -557,7 +596,13 @@ class Agent:
             self._rest_reminder_minutes = 0
         if not paused:
             for t in warnings_to_fire(prev_remaining, self.state.remaining):
+                if t not in self.state.warnings_fired:
+                    self._warn_minutes = t // 60
+                    self._warn_at = time.monotonic()
                 self._warn(t)
+        if getattr(self, "_warn_minutes", 0) and \
+                time.monotonic() - getattr(self, "_warn_at", 0) > 30:
+            self._warn_minutes = 0
         # In Safe Mode the first-heartbeat lease grace is removed: pass
         # lease_issued=True so a missing lease counts as exhausted. A
         # Safe Mode boot with no lease credit locks instead of getting a
@@ -568,22 +613,36 @@ class Agent:
             self.state.parent_lock_suppressed
             and self.state.parent_locked_at
             == self.state.suppressed_locked_at))
-        if self._resting() and charlie and not self.parent_mode:
+        if charlie and not self.api.is_workstation_locked():
+            self._disconnected = False  # session is back; next lock bites
+        if paused and self.locked and not eff_parent_locked:
+            # 彻底停止/暂停 must free an already-locked machine
+            # (review 2026-12-24): otherwise relock loop keeps
+            # disconnecting Charlie after the parent stopped metering.
+            self.locked = False
+            self._disconnected = False
+            if self._resting():
+                self.state.rest_until_mono_ms = 0
+                self.state.streak_seconds = 0
+        if self._resting() and charlie and not self.parent_mode \
+                and not paused:
             # Rest still running: disconnect. Rest expired: only the
             # lock screen (button now clickable) — disconnecting here
             # made login loop forever, Charlie could never click
             # 休息好了 (live bug 2026-12-23 evening).
-            self.do_lock(disconnect=self._rest_remaining_seconds() > 0)
+            self.do_lock(disconnect=self._rest_remaining_seconds() > 0
+                         and not self._lock_ui_fresh())
         elif should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
-                       paused=paused):
-            self.do_lock()
+                       paused=paused, parent_mode=self.parent_mode):
+            self.do_lock(disconnect=not self._lock_ui_fresh())
         elif self.locked and self.state.remaining > 0 \
                 and not eff_parent_locked and not self._resting():
             # Remote add-time cleared the lock: the overlay is dismissed by
             # the UI thread when it next polls; here we just clear the flag.
             self.locked = False
+            self._disconnected = False
         # Publish status + lock signal for the production overlay every
         # tick (1 s): the overlay polls status.json for the countdown
         # and lock.json for the lock screen. The in-process overlay
@@ -598,10 +657,12 @@ class Agent:
                 pass
 
     def do_lock(self, disconnect: bool = True) -> None:
-        if self.locked:
+        if self.locked and (not disconnect
+                            or getattr(self, "_disconnected", False)):
             return
         self.locked = True
         if disconnect:
+            self._disconnected = True
             self.api.lock_workstation()
         # Publish the lock signal immediately (the next tick rewrites it
         # anyway): the production overlay shows the LockScreen within ~1 s.
@@ -615,7 +676,15 @@ class Agent:
                 lockout_status=self.pin_lockout_status,
                 rest_status=lambda: (self._resting(),
                                      self._rest_remaining_seconds()),
-                on_rest_unlock=lambda: self.try_rest_unlock()[0])
+                on_rest_unlock=lambda: self.try_rest_unlock()[0],
+                title=("强制休息中" if self._resting() else
+                       "家长已锁定电脑" if self.state.remaining > 0
+                       else "今天的时间用完了"))
+
+    def _pipe_display_report(self, display_on: bool) -> bool:
+        self._pipe_display_on = bool(display_on)
+        self._pipe_display_at = time.monotonic()
+        return True
 
     def relock_loop(self) -> None:
         """If Charlie unlocks with his own PIN while balance is 0, re-lock
@@ -627,8 +696,11 @@ class Agent:
         usable."""
         while not self._stop.is_set():
             time.sleep(RELOCK_POLL_SECONDS)
-            if self._should_relock():
-                self.api.lock_workstation()
+            try:
+                if self._should_relock():
+                    self.api.lock_workstation()
+            except Exception:
+                pass  # relock thread must never die (review 2026-12-24)
 
     def _should_relock(self) -> bool:
         """One re-lock decision (extracted for testing). True only when
@@ -638,6 +710,8 @@ class Agent:
         """
         if not self.locked or not self.is_charlie():
             return False
+        if self.state.paused:
+            return False  # stopped/paused: never relock
         if self._resting() and self._rest_remaining_seconds() == 0:
             return False  # waiting for the 休息好了 button click
         if self.api.is_workstation_locked() or self.parent_mode:
@@ -669,6 +743,10 @@ class Agent:
             return False, 0
 
     def try_parent_pin(self, pin: str) -> bool:
+        with self._state_lock:
+            return self._try_parent_pin_locked(pin)
+
+    def _try_parent_pin_locked(self, pin: str) -> bool:
         """Check the parent PIN. Enforces the brute-force lockout first:
         while locked out even the correct PIN is rejected. A correct PIN
         resets the lockout immediately; a wrong PIN counts toward the
@@ -688,8 +766,12 @@ class Agent:
         return False
 
     def start_parent_mode(self) -> None:
-        self.parent_mode = True
+        with self._state_lock:
+            return self._start_parent_mode_locked()
+
+    def _start_parent_mode_locked(self) -> None:
         self.parent_mode_since = time.monotonic()
+        self.parent_mode = True
         self._parent_mode_seen_unlocked = False
         self.locked = False
         # PIN unlock overrides a panel forced lock locally (see
@@ -720,154 +802,185 @@ class Agent:
     def sync(self) -> None:
         """Heartbeat. On failure (offline) keep counting against the lease;
         the lease is the only spendable credit while offline."""
+        self._last_sync = time.monotonic()  # attempt, not success
         try:
-            # Gate diagnostics ride every heartbeat (v0.2.8): what the
-            # agent sees (console user, lock flag, display report) so
-            # a frozen countdown is diagnosable from the server.
-            diag = self.api.diagnostics()
-            diag.update({
-                "is_charlie": self.is_charlie(),
-                "charlie_username_setting": self.charlie,
-                "parent_mode": self.parent_mode,
-                "locked": self.locked,
-                "paused": self.state.paused,
-                "remaining_seconds": self.state.remaining,
-                "consumed_seconds": self.state.consumed_seconds,
-                "resting": self._resting(),
-                "rest_remaining_seconds": self._rest_remaining_seconds(),
-                "streak_seconds": self.state.streak_seconds,
-                "lease_remaining_seconds": self.state.lease_remaining_seconds,
-            })
+            with self._state_lock:
+                # Snapshot under lock; network outside lock so tick
+                # is never starved by heartbeat timeout.
+                diag = self.api.diagnostics()
+                diag.update({
+                    "is_charlie": self.is_charlie(),
+                    "charlie_username_setting": self.charlie,
+                    "parent_mode": self.parent_mode,
+                    "locked": self.locked,
+                    "paused": self.state.paused,
+                    "remaining_seconds": self.state.remaining,
+                    "consumed_seconds": self.state.consumed_seconds,
+                    "resting": self._resting(),
+                    "rest_remaining_seconds": self._rest_remaining_seconds(),
+                    "streak_seconds": self.state.streak_seconds,
+                    "lease_remaining_seconds": self.state.lease_remaining_seconds,
+                })
+                sent_used = self._used_since_sync
+                sent_lease_id = self.state.lease_id
             resp = self.client.heartbeat(
-                self._used_since_sync, self.api.display_on(),
-                self.api.monotonic_ms(), self.state.lease_id, diag=diag)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return  # offline: lease enforcement continues locally
-        self._used_since_sync = 0
-        self._last_sync = time.monotonic()
-        if resp.get("ok"):
-            # Day anchor: the server is authoritative. Adopt its date +
-            # unix time, pinned to the current monotonic reading. If the
-            # server date differs from the local day (midnight crossed
-            # while online, or a legacy/wrong seed), move to the server
-            # day — the server's consumed_seconds below then governs the
-            # balance, so a wrong local estimate can neither grant nor
-            # lose time. No date/server_time_unix (old Worker) => keep
-            # the old anchor; the monotonic estimate keeps running.
-            anchor = parse_day_anchor(resp)
-            if anchor is not None:
-                srv_date, srv_unix = anchor
-                now_mono = self.api.monotonic_ms()
-                if srv_date != self.state.date:
-                    self.state = DayState(
-                        date=srv_date,
-                        base_seconds=base_limit_seconds_for_date(srv_date),
-                        anchor_date=srv_date, anchor_server_unix=srv_unix,
-                        anchor_monotonic_ms=now_mono,
-                        pin_failed_attempts=self.state.pin_failed_attempts,
-                        pin_lockout_until_mono_ms=self.state.pin_lockout_until_mono_ms,
-                        pin_lockout_level=self.state.pin_lockout_level,
-                        charlie_username=self.charlie,
-                        parent_usernames=self.parent_usernames)
-                    self._used_since_sync = 0
+                sent_used, self.api.display_on(),
+                self.api.monotonic_ms(), sent_lease_id, diag=diag)
+        except Exception:
+            return  # offline/bad response: lease enforcement continues
+        with self._state_lock:
+            if not isinstance(resp, dict):
+                return
+            self._last_sync = time.monotonic()
+            if resp.get("ok"):
+                self._used_since_sync = max(0, self._used_since_sync - sent_used)
+                # Day anchor: the server is authoritative. Adopt its date +
+                # unix time, pinned to the current monotonic reading. If the
+                # server date differs from the local day (midnight crossed
+                # while online, or a legacy/wrong seed), move to the server
+                # day — the server's consumed_seconds below then governs the
+                # balance, so a wrong local estimate can neither grant nor
+                # lose time. No date/server_time_unix (old Worker) => keep
+                # the old anchor; the monotonic estimate keeps running.
+                anchor = parse_day_anchor(resp)
+                if anchor is not None:
+                    srv_date, srv_unix = anchor
+                    now_mono = self.api.monotonic_ms()
+                    if srv_date != self.state.date:
+                        self.state = DayState(
+                            date=srv_date,
+                            base_seconds=base_limit_seconds_for_date(srv_date),
+                            anchor_date=srv_date, anchor_server_unix=srv_unix,
+                            anchor_monotonic_ms=now_mono,
+                            pin_failed_attempts=self.state.pin_failed_attempts,
+                            pin_lockout_until_mono_ms=self.state.pin_lockout_until_mono_ms,
+                            pin_lockout_level=self.state.pin_lockout_level,
+                            stopped=self.state.stopped,
+                            paused=self.state.stopped,
+                            lease_id=self.state.lease_id,
+                            lease_remaining_seconds=max(
+                                self.state.lease_remaining_seconds,
+                                min(1800, base_limit_seconds_for_date(srv_date))),
+                            last_emergency_at=self.state.last_emergency_at,
+                            charlie_username=self.charlie,
+                            parent_usernames=self.parent_usernames)
+                        self._used_since_sync = 0
+                        self.locked = False
+                    else:
+                        self.state.anchor_date = srv_date
+                        self.state.anchor_server_unix = srv_unix
+                        self.state.anchor_monotonic_ms = now_mono
+                # Pause flag: the server is authoritative for the current day.
+                # Adopt it on every heartbeat (~60 s after the panel toggle).
+                # No "paused" field (old Worker) or a non-boolean value keeps
+                # the last-known state — offline, the agent keeps whatever the
+                # panel last set, persisted in state.bin.
+                paused = parse_paused(resp)
+                if paused is not None:
+                    self.state.paused = paused
+                if isinstance(resp.get("stopped"), bool):
+                    self.state.stopped = resp["stopped"]
+                    if self.state.stopped:
+                        self.state.paused = True
+                # Server username mapping wins; takes effect from the next
+                # tick (~60 s after the panel save, no restart/reinstall).
+                # If the server sent no settings (old Worker), keep last-known.
+                if "settings" in resp:
+                    self.apply_settings(resp.get("settings"))
+                    # Same heartbeat also carries a changed parent PIN, if the
+                    # panel set one. Old PIN stops working as soon as this
+                    # applies; pool and lease are untouched.
+                    self.apply_pin(resp.get("settings"))
+                self.state.lease_id = resp.get("lease_id")
+                self.state.lease_remaining_seconds = int(resp.get("lease_remaining_seconds", 0))
+                # Server balance wins over the local estimate for the pool total;
+                # consumed is authoritative server-side, so re-derive it.
+                if "consumed_seconds" in resp:
+                    self.state.consumed_seconds = int(resp["consumed_seconds"])
+                # Server remaining is authoritative too (base + adjustments -
+                # consumed, where adjustments are the panel's add/subtract-time).
+                # The local agent never adopts adjustments on its own, so derive
+                # them from the server remaining AFTER adopting consumed above.
+                # Without this, a panel add-time never reaches the laptop: the
+                # local remaining stays 0 and a locked laptop stays locked
+                # until the next day (found by the Xiaomi cross-impact audit,
+                # 2026-12-07). Absent field (old Worker) keeps last-known.
+                if "remaining_seconds" in resp:
+                    self.state.adjustments_seconds = (
+                        int(resp["remaining_seconds"])
+                        - self.state.base_seconds
+                        + self.state.consumed_seconds
+                    )
+                if "locked" in resp:
+                    self.state.parent_locked = bool(resp["locked"])
+                    if isinstance(resp.get("locked_at"), int):
+                        if resp["locked_at"] != self.state.parent_locked_at \
+                                and self.state.parent_locked:
+                            # New panel lock beats parent mode (round 8).
+                            self.parent_mode = False
+                        self.state.parent_locked_at = resp["locked_at"]
+                    if not self.state.parent_locked:
+                        self.state.parent_lock_suppressed = False
+                    elif (self.state.parent_locked_at
+                            != self.state.suppressed_locked_at):
+                        # A newer panel lock than the one PIN suppressed.
+                        self.state.parent_lock_suppressed = False
+                # Panel rest/reminder test triggers (verify the 90-min
+                # rule in seconds). Each stamp fires once.
+                rest_test_at = resp.get("rest_test_at")
+                if isinstance(rest_test_at, int) and \
+                        rest_test_at > self.state.last_rest_test_at:
+                    self.state.last_rest_test_at = rest_test_at
+                    if not self._resting():
+                        self.state.rest_until_mono_ms = (
+                            self.api.monotonic_ms() + REST_SECONDS * 1000)
+                        if self.is_charlie() and not self.parent_mode:
+                            self.do_lock()
+                reminder_test_at = resp.get("reminder_test_at")
+                if isinstance(reminder_test_at, int) and \
+                        reminder_test_at > self.state.last_reminder_test_at:
+                    self.state.last_reminder_test_at = reminder_test_at
+                    self._rest_reminder_minutes = 30
+                    self._rest_reminder_at = time.monotonic()
+                    if self.overlay is not None:
+                        try:
+                            self.overlay.show_rest_reminder(30)
+                        except Exception:
+                            pass
+                # Emergency reset (panel button, user 2026-12-23): clear
+                # rest/lock state and kill overlay processes in every
+                # session — remote recovery when Charlie's login flashes
+                # 时间用完了 despite remaining time.
+                emergency_at = resp.get("emergency_at")
+                if isinstance(emergency_at, int) and \
+                        emergency_at > self.state.last_emergency_at:
+                    self.state.last_emergency_at = emergency_at
+                    self.state.rest_until_mono_ms = 0
+                    self.state.streak_seconds = 0
+                    self.state.rest_reminders_fired = ()
+                    if self.state.parent_locked_at <= emergency_at:
+                        self.state.parent_locked = False
+                        self.state.parent_lock_suppressed = False
+                    self.parent_mode = False
                     self.locked = False
-                else:
-                    self.state.anchor_date = srv_date
-                    self.state.anchor_server_unix = srv_unix
-                    self.state.anchor_monotonic_ms = now_mono
-            # Pause flag: the server is authoritative for the current day.
-            # Adopt it on every heartbeat (~60 s after the panel toggle).
-            # No "paused" field (old Worker) or a non-boolean value keeps
-            # the last-known state — offline, the agent keeps whatever the
-            # panel last set, persisted in state.bin.
-            paused = parse_paused(resp)
-            if paused is not None:
-                self.state.paused = paused
-            # Server username mapping wins; takes effect from the next
-            # tick (~60 s after the panel save, no restart/reinstall).
-            # If the server sent no settings (old Worker), keep last-known.
-            if "settings" in resp:
-                self.apply_settings(resp.get("settings"))
-                # Same heartbeat also carries a changed parent PIN, if the
-                # panel set one. Old PIN stops working as soon as this
-                # applies; pool and lease are untouched.
-                self.apply_pin(resp.get("settings"))
-            self.state.lease_id = resp.get("lease_id")
-            self.state.lease_remaining_seconds = int(resp.get("lease_remaining_seconds", 0))
-            # Server balance wins over the local estimate for the pool total;
-            # consumed is authoritative server-side, so re-derive it.
-            if "consumed_seconds" in resp:
-                self.state.consumed_seconds = int(resp["consumed_seconds"])
-            # Server remaining is authoritative too (base + adjustments -
-            # consumed, where adjustments are the panel's add/subtract-time).
-            # The local agent never adopts adjustments on its own, so derive
-            # them from the server remaining AFTER adopting consumed above.
-            # Without this, a panel add-time never reaches the laptop: the
-            # local remaining stays 0 and a locked laptop stays locked
-            # until the next day (found by the Xiaomi cross-impact audit,
-            # 2026-12-07). Absent field (old Worker) keeps last-known.
-            if "remaining_seconds" in resp:
-                self.state.adjustments_seconds = (
-                    int(resp["remaining_seconds"])
-                    - self.state.base_seconds
-                    + self.state.consumed_seconds
-                )
-            if "locked" in resp:
-                self.state.parent_locked = bool(resp["locked"])
-                if isinstance(resp.get("locked_at"), int):
-                    self.state.parent_locked_at = resp["locked_at"]
-                if not self.state.parent_locked:
-                    self.state.parent_lock_suppressed = False
-                elif (self.state.parent_locked_at
-                        != self.state.suppressed_locked_at):
-                    # A newer panel lock than the one PIN suppressed.
-                    self.state.parent_lock_suppressed = False
-            # Panel rest/reminder test triggers (verify the 90-min
-            # rule in seconds). Each stamp fires once.
-            rest_test_at = resp.get("rest_test_at")
-            if isinstance(rest_test_at, int) and \
-                    rest_test_at > self.state.last_rest_test_at:
-                self.state.last_rest_test_at = rest_test_at
-                if not self._resting():
-                    self.state.rest_until_mono_ms = (
-                        self.api.monotonic_ms() + REST_SECONDS * 1000)
-                    if self.is_charlie() and not self.parent_mode:
-                        self.do_lock()
-            reminder_test_at = resp.get("reminder_test_at")
-            if isinstance(reminder_test_at, int) and \
-                    reminder_test_at > self.state.last_reminder_test_at:
-                self.state.last_reminder_test_at = reminder_test_at
-                self._rest_reminder_minutes = 30
-                self._rest_reminder_at = time.monotonic()
-                if self.overlay is not None:
-                    try:
-                        self.overlay.show_rest_reminder(30)
-                    except Exception:
-                        pass
-            # Emergency reset (panel button, user 2026-12-23): clear
-            # rest/lock state and kill overlay processes in every
-            # session — remote recovery when Charlie's login flashes
-            # 时间用完了 despite remaining time.
-            emergency_at = resp.get("emergency_at")
-            if isinstance(emergency_at, int) and \
-                    emergency_at > self.state.last_emergency_at:
-                self.state.last_emergency_at = emergency_at
-                self.state.rest_until_mono_ms = 0
-                self.state.streak_seconds = 0
-                self.state.rest_reminders_fired = ()
-                self.state.parent_locked = False
-                self.state.parent_lock_suppressed = False
-                self.locked = False
-                self._write_lock_marker()
-                if os.name == "nt":
-                    try:
-                        subprocess.run(
-                            ["taskkill", "/IM",
-                             "AttentionTimeOverlay.exe", "/F"],
-                            capture_output=True, timeout=10)
-                    except Exception:
-                        pass
-            self.store.save(self.state)
+                    self._write_lock_marker()
+                    self._emergency_kill_pending = True
+                self.store.save(self.state)
+        # Emergency overlay kill/relaunch outside state lock.
+        if getattr(self, "_emergency_kill_pending", False):
+            self._emergency_kill_pending = False
+            if os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/IM",
+                         "AttentionTimeOverlay.exe", "/F"],
+                        capture_output=True, timeout=10)
+                    subprocess.run(
+                        ["schtasks", "/run", "/tn",
+                         "AttentionTimeOS-Overlay"],
+                        capture_output=True, timeout=10)
+                except Exception:
+                    pass
 
     def _warn(self, threshold_seconds: int) -> None:
         if threshold_seconds in self.state.warnings_fired:
@@ -885,9 +998,10 @@ class Agent:
         # failure only disables pipe unlock (the overlay then shows
         # "服务未响应"); Win+L + re-lock still enforce the lock.
         try:
-            pipe_ok = self._pin_pipe.start(self.try_parent_pin,
-                                           self.pin_lockout_status,
-                                           self.try_rest_unlock)
+            pipe_ok = self._pin_pipe.start(
+                self.try_parent_pin, self.pin_lockout_status,
+                self.try_rest_unlock,
+                display_report_fn=self._pipe_display_report)
         except Exception as exc:
             pipe_ok = False
             print(f"warning: PIN pipe server raised ({exc}); "
@@ -898,12 +1012,24 @@ class Agent:
                   "production LockScreen PIN unlock unavailable",
                   file=sys.stderr)
         threading.Thread(target=self.relock_loop, daemon=True).start()
+        threading.Thread(target=self._sync_loop, daemon=True).start()
         while not self._stop.is_set():
-            self.tick()
-            if time.monotonic() - self._last_sync >= SYNC_SECONDS:
-                self.sync()
-                self.store.save(self.state)
+            try:
+                self.tick()
+            except Exception as exc:
+                print(f"warning: tick failed ({exc})", file=sys.stderr)
             time.sleep(TICK_SECONDS)
+
+    def _sync_loop(self) -> None:
+        # Network on its own thread: offline heartbeat must not starve
+        # the 1s tick (review 2026-12-24: ~11s wall credited as 1s,
+        # lock marker stale, lock screen flicker).
+        while not self._stop.is_set():
+            time.sleep(SYNC_SECONDS)
+            try:
+                self.sync()
+            except Exception as exc:
+                print(f"warning: sync failed ({exc})", file=sys.stderr)
 
     def stop(self) -> None:
         self._stop.set()
@@ -911,7 +1037,8 @@ class Agent:
             self._pin_pipe.stop()
         except Exception:
             pass
-        self.store.save(self.state)
+        with self._state_lock:
+            self.store.save(self.state)
 
 
 def main() -> int:

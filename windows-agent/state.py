@@ -18,6 +18,7 @@ import hashlib
 import hmac as hmac_mod
 import json
 import os
+import threading
 
 from core import DayState
 
@@ -100,6 +101,7 @@ class StateStore:
             "last_reminder_test_at": state.last_reminder_test_at,
             "last_emergency_at": state.last_emergency_at,
             "paused": state.paused,
+            "stopped": state.stopped,
             "warnings_fired": list(state.warnings_fired),
             "charlie_username": state.charlie_username,
             "parent_usernames": list(state.parent_usernames),
@@ -117,19 +119,37 @@ class StateStore:
             "pin_lockout_level": state.pin_lockout_level,
         }, sort_keys=True).encode()
         blob = _dpapi_protect(payload) if _dpapi_available() else _fallback_protect(payload)
-        tmp = self.path + ".tmp"
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
         with open(tmp, "wb") as f:
             f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
     def load(self) -> DayState | None:
         if not os.path.exists(self.path):
             return None
-        with open(self.path, "rb") as f:
-            blob = f.read()
-        payload = _dpapi_unprotect(blob) if _dpapi_available() else _fallback_unprotect(blob)
-        d = json.loads(payload)
-        return DayState(date=d["date"], base_seconds=d["base_seconds"],
+        try:
+            with open(self.path, "rb") as f:
+                blob = f.read()
+            payload = _dpapi_unprotect(blob) if _dpapi_available() else _fallback_unprotect(blob)
+            d = json.loads(payload)
+            if not isinstance(d, dict) or "date" not in d:
+                raise ValueError("bad state")
+        except Exception:
+            # Corrupt state must never crash-loop the service into
+            # unlimited free time (review 2026-12-24). Quarantine the
+            # bad file; caller rebuilds fail-closed and heartbeat
+            # restores the real balance from the server.
+            try:
+                os.replace(self.path, self.path + ".bad")
+            except OSError:
+                pass
+            return DayState(date="2999-01-01", base_seconds=0,
+                            consumed_seconds=0, lease_id="quarantine", charlie_username="",
+                            lease_remaining_seconds=0)
+        try:
+            return DayState(date=d["date"], base_seconds=d["base_seconds"],
                         adjustments_seconds=d.get("adjustments_seconds", 0),
                         consumed_seconds=d.get("consumed_seconds", 0),
                         lease_remaining_seconds=d.get("lease_remaining_seconds", 0),
@@ -144,6 +164,7 @@ class StateStore:
                         last_reminder_test_at=d.get("last_reminder_test_at", 0),
                         last_emergency_at=d.get("last_emergency_at", 0),
                         paused=d.get("paused", False),
+                        stopped=d.get("stopped", False),
                         warnings_fired=tuple(d.get("warnings_fired", [])),
                         charlie_username=d.get("charlie_username", "charlie"),
                         parent_usernames=tuple(d.get("parent_usernames", [])),
@@ -153,3 +174,7 @@ class StateStore:
                         pin_failed_attempts=d.get("pin_failed_attempts", 0),
                         pin_lockout_until_mono_ms=d.get("pin_lockout_until_mono_ms", 0),
                         pin_lockout_level=d.get("pin_lockout_level", 0))
+        except Exception:
+            return DayState(date="2999-01-01", base_seconds=0,
+                            lease_id="quarantine", charlie_username="",
+                            lease_remaining_seconds=0)

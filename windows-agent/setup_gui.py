@@ -35,7 +35,7 @@ What install does:
   8. Starts the service and verifies it is RUNNING.
 
 Version: APP_VERSION in version.py is the single source of truth
-(this build: 0.4.2). The installer window title shows it, and the
+(this build: 0.8.7). The installer window title shows it, and the
 same version is shown on the laptop overlay / lock screen and in the
 parent panel (from the heartbeat). Whoever changes code bumps
 version.py in the SAME batch.
@@ -61,7 +61,7 @@ from display_state import display_state_dir  # noqa: E402
 from version import APP_VERSION  # noqa: E402  (single source of truth)
 from winapi import register_safe_boot, unregister_safe_boot  # noqa: E402
 
-# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.4.2):
+# Baked-in backend connection (v0.2.2, 2026-12-07, parent request; still current in 0.8.7):
 # the Worker URL and device token never change between installs of this
 # family's laptop, so the installer no longer asks for them — it writes
 # these straight into config.json. Only the two usernames, the device ID
@@ -207,6 +207,7 @@ class Installer:
             raise RuntimeError(f"icacls failed on {path}: {r.stderr.strip()}")
 
     def _prepare_existing_install(self) -> None:
+        self._teardown_started = True
         """Make a reinstall over a previous (possibly broken) install
         able to overwrite the .exe files and register cleanly.
         Best effort throughout:
@@ -225,7 +226,14 @@ class Installer:
           can repair them."""
         if os.path.isdir(self.dir):
             run(["icacls", self.dir, "/grant:r",
-                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
+                 "Administrators:F", "/C", "/Q"])
+            for _n in ("AttentionTimeAgent.exe",
+                       "AttentionTimeOverlay.exe", "config.json",
+                       "nssm.exe", "state.bin"):
+                _p = os.path.join(self.dir, _n)
+                if os.path.isfile(_p):
+                    run(["icacls", _p, "/grant:r",
+                         "Administrators:F", "/C", "/Q"])
         if service_exists():
             run(["sc", "stop", SERVICE_NAME])
             import time
@@ -306,7 +314,122 @@ class Installer:
             "before logging in as Charlie.")
 
     # -- install ------------------------------------------------------
-    def install(self, charlie: str, parent: str, worker_url: str,
+    def install(self, *args, **kwargs):
+        # Rollback: back up current binaries/config; on failure
+        # restore them and restart old service.
+        backed = []
+        if os.path.isdir(self.dir):
+            run(["icacls", self.dir, "/grant:r",
+                 "Administrators:F", "/C", "/Q"])
+        for _n in ("AttentionTimeAgent.exe",
+                   "AttentionTimeOverlay.exe", "config.json",
+                   "nssm.exe"):
+            _p = os.path.join(self.dir, _n)
+            if os.path.isfile(_p):
+                run(["icacls", _p, "/grant:r",
+                     "Administrators:F", "/C", "/Q"])
+        for name in ("AttentionTimeAgent.exe",
+                     "AttentionTimeOverlay.exe", "config.json",
+                     "nssm.exe"):
+            src = os.path.join(self.dir, name)
+            if os.path.isfile(src):
+                try:
+                    if name == "config.json":
+                        open(src + ".bak", "wb").close()
+                        for spec in CONFIG_ACLS:
+                            self._icacls(src + ".bak", spec)
+                    shutil.copy2(src, src + ".bak")
+                    backed.append(name)
+                except Exception:
+                    try:
+                        os.remove(src + ".bak")
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"backup of {name} failed; install aborted, "
+                        "previous version untouched")
+        self._teardown_started = False
+        try:
+            result = self._install_inner(*args, **kwargs)
+            for name in backed:
+                try:
+                    os.remove(os.path.join(self.dir, name + ".bak"))
+                except Exception:
+                    pass
+            return result
+        except Exception:
+            if not backed:
+                self.log("WARNING: install failed with no previous "
+                         "version to roll back; check metering.")
+                raise
+            if not getattr(self, "_teardown_started", False):
+                for name in backed:
+                    try:
+                        os.remove(os.path.join(self.dir, name + ".bak"))
+                    except Exception:
+                        pass
+                raise
+            self.log("Install failed; rolling back previous version...")
+            try:
+                self._prepare_existing_install()
+                self._kill_and_wait()
+                for name in backed:
+                    self._copy_with_retry(
+                        os.path.join(self.dir, name + ".bak"),
+                        os.path.join(self.dir, name))
+                    if name == "config.json":
+                        for spec in CONFIG_ACLS:
+                            self._icacls(os.path.join(self.dir, name), spec)
+                nssm = os.path.join(self.dir, "nssm.exe")
+                agent = os.path.join(self.dir, "AttentionTimeAgent.exe")
+                if os.path.isfile(nssm) and backed:
+                    steps = [
+                        run([nssm, "install", SERVICE_NAME, agent,
+                             "--no-ui"]),
+                        run([nssm, "set", SERVICE_NAME,
+                             "AppDirectory", self.dir]),
+                        run([nssm, "set", SERVICE_NAME, "Start",
+                             "SERVICE_AUTO_START"]),
+                        run([nssm, "set", SERVICE_NAME, "ObjectName",
+                             r"NT AUTHORITY\SYSTEM"]),
+                        run([nssm, "start", SERVICE_NAME]),
+                    ]
+                    if any(r.returncode != 0 for r in steps):
+                        raise RuntimeError(
+                            "rollback service reinstall failed")
+                    if not register_safe_boot(SERVICE_NAME):
+                        self.log("WARNING: Safe Mode registration "
+                                 "failed in rollback.")
+                    overlay = os.path.join(
+                        self.dir, "AttentionTimeOverlay.exe")
+                    ps = (
+                        "$A = New-ScheduledTaskAction -Execute "
+                        f"'{overlay}'; "
+                        "$T = New-ScheduledTaskTrigger -AtLogOn; "
+                        "$P = New-ScheduledTaskPrincipal -GroupId "
+                        "'Users' -RunLevel Limited; "
+                        "$S = New-ScheduledTaskSettingsSet "
+                        "-MultipleInstances Parallel "
+                        "-AllowStartIfOnBatteries "
+                        "-DontStopIfGoingOnBatteries "
+                        "-ExecutionTimeLimit (New-TimeSpan -Seconds 0); "
+                        f"Register-ScheduledTask -TaskName "
+                        f"'{OVERLAY_TASK}' -Action $A -Trigger $T "
+                        "-Principal $P -Settings $S -Force | Out-Null")
+                    r = run_ps(ps)
+                    if r.returncode != 0:
+                        self.log("WARNING: overlay task rebuild "
+                                 "failed in rollback.")
+                    self.log("Rollback done: previous version restored.")
+                else:
+                    self.log("WARNING: rollback could not restore "
+                             "service (nssm missing); NO metering "
+                             "until reinstall.")
+            except Exception as rb:
+                self.log(f"Rollback failed ({rb}); reinstall manually.")
+            raise
+
+    def _install_inner(self, charlie: str, parent: str, worker_url: str,
                 device_token: str, pin: str, device_id: str) -> None:
         self.log("Checking: is Charlie an administrator? ...")
         if user_is_admin(charlie):
@@ -479,7 +602,7 @@ class Installer:
             # only fires at logon, and prepare() killed the running
             # overlay, so without this the countdown stays gone until
             # the next logoff/logon (observed 2026-12-23: display
-            # report stale 86 s after a v0.4.2 overwrite install).
+            # report stale 86 s after a v0.8.7 overwrite install).
             # Other already-logged-on sessions still need one
             # logoff/logon to pick up their overlay.
             try:
@@ -517,9 +640,13 @@ class Installer:
         # A v0.2.3 partial install left the .exe files with empty
         # DACLs; put an Administrators grant back first or nssm.exe
         # cannot even launch and the files cannot be deleted.
-        if os.path.isdir(self.dir):
-            run(["icacls", self.dir, "/grant:r",
-                 "Administrators:(OI)(CI)F", "/T", "/C", "/Q"])
+        for _n in ("AttentionTimeAgent.exe",
+                   "AttentionTimeOverlay.exe", "config.json",
+                   "nssm.exe"):
+            _p = os.path.join(self.dir, _n)
+            if os.path.isfile(_p):
+                run(["icacls", _p, "/grant:r",
+                     "Administrators:F", "/C", "/Q"])
         self.log("Stopping the service ...")
         nssm_exe = os.path.join(self.dir, "nssm.exe")
         if os.path.isfile(nssm_exe):
@@ -542,7 +669,9 @@ class Installer:
                      "SafeBoot\\Minimal\\AttentionTimeOS and \\Network\\"
                      "AttentionTimeOS manually if so.")
         if delete_data:
-            for name in ("config.json", "state.bin"):
+            for name in ("config.json", "state.bin", "config.json.bak",
+                         "AttentionTimeAgent.exe.bak",
+                         "AttentionTimeOverlay.exe.bak", "nssm.exe.bak"):
                 p = os.path.join(self.dir, name)
                 if os.path.exists(p):
                     os.remove(p)
@@ -659,7 +788,7 @@ class SetupApp:
         if not vals["parent"]:
             errors.append("请填写家长管理员用户名。")
         pin = vals["pin"]
-        if not (pin.isdigit() and 4 <= len(pin) <= 8):
+        if not (pin.isascii() and pin.isdigit() and 4 <= len(pin) <= 8):
             errors.append("家长 PIN 必须是 4–8 位数字。")
         if errors:
             messagebox.showerror("请先补齐", "\n".join(errors))
@@ -724,7 +853,7 @@ def self_test() -> int:
     from core import base_limit_seconds, hash_pin, verify_pin
     from version import is_valid_version as _is_valid_version
     assert _is_valid_version(VERSION), f"VERSION malformed: {VERSION!r}"
-    # Baked-in backend connection (v0.2.2, still current in 0.4.2): the installer must carry the
+    # Baked-in backend connection (v0.2.2, still current in 0.8.7): the installer must carry the
     # real Worker URL + device token, or a fresh install cannot sync.
     assert DEFAULT_WORKER_URL.startswith("https://") and \
         DEFAULT_WORKER_URL.endswith(".workers.dev"), "bad baked Worker URL"

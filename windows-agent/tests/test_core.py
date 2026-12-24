@@ -1087,6 +1087,9 @@ class TestAgentDisplay(unittest.TestCase):
         agent.state.consumed_seconds = 1000
         agent.state.lease_remaining_seconds = 1800
         agent.state.lease_id = 1
+        import time as _t
+        agent._pipe_display_on = display_on
+        agent._pipe_display_at = _t.monotonic()
         return agent
 
     def test_display_off_tick_consumes_nothing(self):
@@ -1126,10 +1129,10 @@ class TestAgentDisplay(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     """APP_VERSION (version.py) is the single source of truth: every
     build must be identifiable on the running app (overlay, installer,
-    panel). This batch is 0.4.2."""
+    panel). This batch is 0.8.7."""
 
     def test_version_is_0_2_3_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.4.2")
+        self.assertEqual(APP_VERSION, "0.8.7")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1151,7 +1154,7 @@ class TestVersion(unittest.TestCase):
         class FakeResp:
             def __enter__(self): return self
             def __exit__(self, *a): return False
-            def read(self): return b'{"ok": true}'
+            def read(self, n=-1): return b'{"ok": true}'
 
         orig = urllib.request.urlopen
         urllib.request.urlopen = lambda req, timeout=None: (
@@ -1161,12 +1164,12 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.4.2")
+        self.assertEqual(captured.get("agent_version"), "0.8.7")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)
 
     def test_heartbeat_carries_gate_diagnostics(self):
-        # v0.4.2: sync() must attach what the metering gates see, so a
+        # v0.8.7: sync() must attach what the metering gates see, so a
         # frozen countdown is diagnosable from the server.
         import tempfile
         from agent import Agent

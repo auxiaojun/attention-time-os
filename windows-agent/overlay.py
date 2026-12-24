@@ -103,6 +103,15 @@ class DisplayPowerWatcher:
     # limit, or a screen-off report expires and metering resumes.
     REFRESH_SECONDS = 2.0
 
+    @property
+    def display_on(self) -> bool:
+        if self._manual_off:
+            return False
+        # Watcher thread dead => OS state frozen; fail-closed ON.
+        if self._thread is not None and not self._thread.is_alive():
+            return True
+        return bool(self._on)
+
     def start(self) -> bool:
         """Start the watcher thread. Returns False off Windows."""
         if os.name != "nt":
@@ -487,8 +496,9 @@ class CountdownOverlay:
             # Chrome reveals it again on the desktop.
             win.attributes("-topmost", False)
             win.overrideredirect(True)  # no title bar / close button
+            win.protocol("WM_DELETE_WINDOW", lambda: None)  # no Alt+F4
             win.configure(bg="#1f2937")
-            win.geometry(f"300x84+{px}+{py}")  # wide enough for 家长模式 text
+            win.geometry(f"300x84{px:+d}{py:+d}")  # wide enough for 家长模式 text
             label = tk.Label(win, text="剩余 --:--", fg="white",
                              bg="#1f2937", font=("Segoe UI", 16, "bold"))
             label.pack(pady=(6, 0))
@@ -651,8 +661,9 @@ class CountdownOverlay:
             cover = tk.Toplevel(self.root)
             cover.attributes("-topmost", True)
             cover.overrideredirect(True)
+            cover.protocol("WM_DELETE_WINDOW", lambda: None)
             cover.configure(bg="black", cursor="none")
-            cover.geometry(f"{mw}x{mh}+{x}+{y}")
+            cover.geometry(f"{mw}x{mh}{x:+d}{y:+d}")
             cover.bind("<Key>", lambda e: self.dismiss_black_cover())
             cover.bind("<Button>", lambda e: self.dismiss_black_cover())
             cover.bind("<Motion>", self._cover_motion)
@@ -694,7 +705,8 @@ class CountdownOverlay:
                 pass
 
     def show_lock(self, on_pin, lockout_status=None,
-                  rest_status=None, on_rest_unlock=None) -> None:
+                  rest_status=None, on_rest_unlock=None,
+                  title="今天的时间用完了") -> None:
         """Open the full-screen lock window (in its own thread).
 
         ``lockout_status`` is a callable returning (locked, seconds_left),
@@ -710,7 +722,7 @@ class CountdownOverlay:
         if self._lock is not None and not self._lock.closed:
             return
         lock = LockScreen(on_pin, lockout_status=lockout_status,
-                          rest_status=rest_status,
+                          rest_status=rest_status, title=title,
                           on_rest_unlock=on_rest_unlock,
                           on_close=lambda: setattr(self, "_lock", None))
         self._lock = lock
@@ -792,7 +804,8 @@ class LockScreen:
     """
 
     def __init__(self, on_pin, lockout_status=None, on_close=None,
-                 rest_status=None, on_rest_unlock=None):
+                 rest_status=None, on_rest_unlock=None,
+                 title="今天的时间用完了"):
         self.on_pin = on_pin
         self.lockout_status = lockout_status
         self.on_close = on_close
@@ -801,7 +814,7 @@ class LockScreen:
         self.closed = False
         self._lockout_after_id = None
         self.root = tk.Tk()
-        self.root.title("时间用完了")
+        self.root.title(title)
         self.root.attributes("-topmost", True)
         self.root.attributes("-fullscreen", True)
         self.root.configure(bg="#111827")
@@ -818,22 +831,26 @@ class LockScreen:
             cover = tk.Toplevel(self.root)
             cover.attributes("-topmost", True)
             cover.overrideredirect(True)
+            cover.protocol("WM_DELETE_WINDOW", lambda: None)
             cover.configure(bg="#111827")
-            cover.geometry(f"{mw}x{mh}+{x}+{y}")
+            cover.geometry(f"{mw}x{mh}{x:+d}{y:+d}")
             cover.protocol("WM_DELETE_WINDOW", lambda: None)
             cover.bind("<Alt-F4>", lambda e: "break")
-            tk.Label(cover, text="今天的时间用完了", fg="white",
+            tk.Label(cover, text=title, fg="white",
                      bg="#111827",
                      font=("Segoe UI", 28, "bold")).pack(pady=80)
             self._covers.append(cover)
         frame = tk.Frame(self.root, bg="#111827")
         frame.place(relx=0.5, rely=0.45, anchor="center")
-        self.title_label = tk.Label(frame, text="今天的时间用完了", fg="white",
+        self.title_label = tk.Label(frame, text=title, fg="white",
                                     bg="#111827",
                                     font=("Segoe UI", 28, "bold"))
         self.title_label.pack(pady=12)
+        _sub = ("请家长输入 PIN，或在家长面板解除锁定。"
+                if title == "家长已锁定电脑" else
+                "电脑已锁定。明天 0 点自动恢复，或请家长加时 / 输入家长 PIN。")
         self.sub_label = tk.Label(
-            frame, text="电脑已锁定。明天 0 点自动恢复，或请家长加时 / 输入家长 PIN。",
+            frame, text=_sub,
             fg="#d1d5db", bg="#111827", font=("Segoe UI", 12))
         self.sub_label.pack(pady=8)
         # Forced-rest unlock: disabled until the 10 min rest elapsed,
@@ -886,6 +903,11 @@ class LockScreen:
         else:
             self.rest_btn.config(state="disabled")
         if not self.closed:
+            try:
+                self.root.lift()
+                self.entry.focus_force()
+            except Exception:
+                pass
             try:
                 self.root.after(1000, self._refresh_rest)
             except Exception:

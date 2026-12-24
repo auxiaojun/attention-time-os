@@ -106,7 +106,7 @@ class TestDirectoryAcls(unittest.TestCase):
         # inherited Users:(RX) back off. Reversed, config.json would
         # end up readable by Charlie.
         import inspect
-        src = inspect.getsource(setup_gui.Installer.install)
+        src = inspect.getsource(setup_gui.Installer._install_inner)
         self.assertLess(src.index("INSTALL_DIR_ACLS"),
                         src.index("CONFIG_ACLS"))
 
@@ -115,7 +115,7 @@ class TestDirectoryAcls(unittest.TestCase):
         # service, kill the overlay and repair ACLs before copying,
         # or locked/empty-DACL .exe files cannot be overwritten.
         import inspect
-        src = inspect.getsource(setup_gui.Installer.install)
+        src = inspect.getsource(setup_gui.Installer._install_inner)
         self.assertLess(src.index("_prepare_existing_install"),
                         src.index("_copy_with_retry(agent_src"))
         prep = inspect.getsource(
@@ -127,7 +127,7 @@ class TestDirectoryAcls(unittest.TestCase):
         self.assertIn('"sc", "delete"', prep)
         self.assertIn('"/delete", "/tn", SERVICE_NAME', prep)
         self.assertIn("_kill_and_wait", prep)
-        self.assertIn("Administrators:(OI)(CI)F", prep)
+        self.assertIn("Administrators:F", prep)
 
     def test_running_check_is_locale_proof(self):
         # v0.2.5 verified the agent by searching schtasks output for
@@ -135,7 +135,7 @@ class TestDirectoryAcls(unittest.TestCase):
         # running agent was reported as failed. Verification must use
         # the agent's own status file (fresh + matching version).
         import inspect
-        src = inspect.getsource(setup_gui.Installer.install)
+        src = inspect.getsource(setup_gui.Installer._install_inner)
         self.assertIn("load_service_status", src)
         self.assertIn('st["agent_version"] == VERSION', src)
         self.assertNotIn('"Running" not in', src)
@@ -161,7 +161,7 @@ class TestUsernameExistence(unittest.TestCase):
 
     def test_install_refuses_unknown_username(self):
         import inspect
-        src = inspect.getsource(setup_gui.Installer.install)
+        src = inspect.getsource(setup_gui.Installer._install_inner)
         self.assertIn("user_exists", src)
         # The check must run before any file is copied.
         self.assertLess(src.index("user_exists"),

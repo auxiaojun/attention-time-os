@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import tempfile
 
 STATUS_STALE_MS = 10_000  # older than this: treat as stale
@@ -55,6 +56,7 @@ STATUS_KEYS = frozenset({
     "remaining_seconds", "paused", "locked", "date",
     "agent_version", "monotonic_ms", "parent_mode",
     "resting", "rest_remaining_seconds", "rest_reminder_minutes",
+    "warn_minutes",
 })
 
 
@@ -89,7 +91,7 @@ def _atomic_write_json(path: str, payload: dict) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     data = json.dumps(payload, sort_keys=True).encode()
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
@@ -100,7 +102,7 @@ def write_service_status(path: str, *, remaining_seconds: int, paused: bool,
                          now_mono_ms: int, parent_mode: bool = False,
                          resting: bool = False,
                          rest_remaining_seconds: int = 0,
-                         rest_reminder_minutes: int = 0) -> None:
+                         rest_reminder_minutes: int = 0, warn_minutes: int = 0) -> None:
     """Publish one status snapshot. Only the fixed, non-sensitive key
     set is ever written — there is no way to add extra fields."""
     _atomic_write_json(path, {
@@ -114,6 +116,7 @@ def write_service_status(path: str, *, remaining_seconds: int, paused: bool,
         "resting": bool(resting),
         "rest_remaining_seconds": max(0, int(rest_remaining_seconds)),
         "rest_reminder_minutes": max(0, int(rest_reminder_minutes)),
+        "warn_minutes": max(0, int(warn_minutes)),
     })
 
 
@@ -128,7 +131,7 @@ def load_service_status(path: str) -> dict | None:
     a forged or half-written file must never be displayed as fact."""
     try:
         with open(path, "rb") as f:
-            data = json.loads(f.read())
+            data = json.loads(f.read(65537))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -154,6 +157,8 @@ def load_service_status(path: str) -> dict | None:
     if not _is_int(data["rest_remaining_seconds"]) or data["rest_remaining_seconds"] < 0:
         return None
     if not _is_int(data["rest_reminder_minutes"]) or data["rest_reminder_minutes"] < 0:
+        return None
+    if not _is_int(data.get("warn_minutes", 0)) or data.get("warn_minutes", 0) < 0:
         return None
     return data
 
@@ -215,7 +220,7 @@ def load_lock_ui_heartbeat(path: str) -> dict | None:
     corrupt, or malformed."""
     try:
         with open(path, "rb") as f:
-            data = json.loads(f.read())
+            data = json.loads(f.read(65537))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -243,7 +248,7 @@ def load_lock_marker(path: str) -> dict | None:
     or malformed (extra keys, wrong types)."""
     try:
         with open(path, "rb") as f:
-            data = json.loads(f.read())
+            data = json.loads(f.read(65537))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):

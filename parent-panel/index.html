@@ -27,9 +27,10 @@
   <p id="backendNotice" class="muted" hidden>后端还没部署，登录会失败 — 先按 cloudflare/README.md 部署 Worker，拿到 Worker 地址填进面板的 config.js 再重新部署面板。</p>
   <label>用户名<br><input id="username" size="52" value="parent" readonly></label><br>
   <label>密码<br><input id="parentPassword" type="password" size="52" autocomplete="current-password" placeholder="部署 Worker 时创建的家长密码"></label><br>
+  <label><input type="checkbox" id="rememberPw"> 记住密码（下次打开自动登录）</label><br>
   <button id="loginBtn">登录</button>
   <span id="loginErr"></span>
-  <p class="muted">用户名固定是 parent。密码只存在本次会话（sessionStorage），关闭标签页即清除，不会写进任何文件。</p>
+  <p class="muted">用户名固定是 parent。勾选「记住密码」后密码保存在这台设备的浏览器里，下次自动登录；不勾只保存在本次会话。只在自己的设备上勾选。</p>
 </section>
 
 <section id="panel" hidden>
@@ -39,8 +40,9 @@
     <div class="muted" id="poolDetail"></div>
     <div id="lockState"></div>
     <div id="pauseState"></div>
-    <p><button id="pauseBtn">暂停计时</button> <span id="pauseMsg" class="muted"></span></p>
-    <p class="muted">暂停只停计时，不锁电脑；午夜新的一天自动恢复计时。暂停期间电脑照常用，不扣时间。</p>
+    <p><button id="pauseBtn">暂停计时</button>
+    <button id="stopBtn" class="danger">彻底停止</button> <span id="pauseMsg" class="muted"></span></p>
+    <p class="muted">暂停只停计时，不锁电脑；午夜新的一天自动恢复计时。「彻底停止」跨天持续，直到你点「重新启动计时」才恢复。期间电脑照常用，不扣时间。</p>
   </div>
 
   <div class="card">
@@ -71,6 +73,9 @@
     <div style="margin-top:10px">
       <button id="restTestBtn" class="ghost">测试强制休息（立即锁 10 分钟）</button>
       <button id="reminderTestBtn" class="ghost">测试休息提醒</button>
+    </div>
+    <div style="margin-top:10px">
+      <button id="emergencyBtn" class="danger">紧急恢复（杀界面进程+清锁）</button>
     </div>
     <div id="addTimeMsg" class="muted" style="margin-top:8px"></div>
     <p class="muted">正数加时间、负数减时间。「立即锁定」= 不管还剩多少时间，马上锁住查理的电脑（约 60 秒内生效）；「解除锁定」取消这个强制锁。时间归零时也会自动锁，那个不用手动。</p>
@@ -114,6 +119,7 @@ const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600),
 let base = (window.ATO_CONFIG && window.ATO_CONFIG.workerUrl || '').trim().replace(/\/$/, '');
 let token = '';
 let pausedNow = false;
+let stoppedNow = false;
 const BACKEND_NOT_DEPLOYED = '后端还没部署，登录会失败 — 先按 cloudflare/README.md 部署 Worker，拿到 Worker 地址填进面板的 config.js 再重新部署面板。';
 if (!base) { const n = document.getElementById('backendNotice'); if (n) n.hidden = false; }
 
@@ -130,8 +136,12 @@ async function refresh() {
   $('poolDetail').textContent = `基础 ${d.pool.base_seconds/60} 分钟 · 调整 ${d.pool.adjustments_seconds/60} 分钟 · 已用 ${d.pool.consumed_seconds/60} 分钟`;
   $('lockState').textContent = d.pool.locked ? '状态：家长已强制锁定' : '状态：正常';
   pausedNow = !!d.pool.paused;
-  $('pauseState').textContent = pausedNow ? '计时状态：已暂停（只停计时，不锁电脑）' : '计时状态：计时中';
-  $('pauseBtn').textContent = pausedNow ? '恢复计时' : '暂停计时';
+  stoppedNow = !!d.pool.stopped;
+  $('pauseState').textContent = stoppedNow ? '计时状态：已彻底停止（跨天持续，手动重新启动才恢复）'
+    : pausedNow ? '计时状态：已暂停（只停计时，不锁电脑，午夜自动恢复）' : '计时状态：计时中';
+  $('pauseBtn').textContent = stoppedNow ? '已彻底停止' : pausedNow ? '恢复计时' : '暂停计时';
+  $('pauseBtn').disabled = stoppedNow;
+  $('stopBtn').textContent = stoppedNow ? '重新启动计时' : '彻底停止';
   if (d.settings) {
     if (d.settings.charlie_username) $('charlieUsername').value = d.settings.charlie_username;
     if (Array.isArray(d.settings.parent_usernames)) $('parentUsernames').value = d.settings.parent_usernames.join(', ');
@@ -151,8 +161,13 @@ $('loginBtn').onclick = async () => {
   if (username !== 'parent') { $('loginErr').textContent = '用户名固定是 parent。'; return; }
   if (!token) { $('loginErr').textContent = '请输入密码。'; return; }
   if (!base) { $('loginErr').textContent = BACKEND_NOT_DEPLOYED; return; }
-  sessionStorage.setItem('ato-token', token);
-  try { await refresh(); $('login').hidden = true; $('panel').hidden = false; $('loginErr').textContent = ''; }
+  try { await refresh();
+    // Store only after verification (review 2026-12-24: wrong
+    // password was remembered and auto-retried forever).
+    sessionStorage.setItem('ato-token', token);
+    if ($('rememberPw').checked) localStorage.setItem('ato-token', token);
+    else localStorage.removeItem('ato-token');
+    $('login').hidden = true; $('panel').hidden = false; $('loginErr').textContent = ''; }
   catch (e) {
     // Network / fetch failure means the Worker is unreachable (usually: not deployed yet).
     if (e instanceof TypeError || /Failed to fetch|NetworkError|Load failed/i.test(e.message)) {
@@ -192,7 +207,7 @@ $('changePinBtn').onclick = async () => {
   } catch (e) { msg.textContent = '保存失败：' + e.message; }
 };
 $('refreshBtn').onclick = () => refresh().catch(e => alert(e.message));
-$('logoutBtn').onclick = () => { sessionStorage.clear(); location.reload(); };
+$('logoutBtn').onclick = () => { sessionStorage.clear(); localStorage.removeItem('ato-token'); location.reload(); };
 async function busy(btn, fn) {
   if (btn.disabled) return;
   btn.disabled = true;
@@ -225,6 +240,17 @@ $('pauseBtn').onclick = async () => {
     msg.textContent = target ? '已暂停。电脑约 60 秒内停止计时，不锁电脑；午夜自动恢复。' : '已恢复计时。电脑约 60 秒内继续计时。';
   } catch (e) { msg.textContent = '保存失败：' + e.message; }
 };
+$('stopBtn').onclick = async () => {
+  const msg = $('pauseMsg');
+  const target = !stoppedNow;
+  if (target && !confirm('彻底停止计时？跨天持续，直到你手动重新启动。')) return;
+  msg.textContent = '保存中…';
+  try {
+    await api('/parent/pause', { method: 'POST', body: JSON.stringify({ stopped: target }) });
+    await refresh();
+    msg.textContent = target ? '已彻底停止。电脑约 15 秒内停止计时，跨天持续。' : '已重新启动计时。电脑约 15 秒内继续计时。';
+  } catch (e) { msg.textContent = '保存失败：' + e.message; }
+};
 $('restTestBtn').onclick = () => busy($('restTestBtn'), async () => {
   const msg = $('addTimeMsg');
   msg.textContent = '提交中…';
@@ -235,6 +261,13 @@ $('reminderTestBtn').onclick = () => busy($('reminderTestBtn'), async () => {
   const msg = $('addTimeMsg');
   msg.textContent = '提交中…';
   try { await api('/parent/rest-test', { method: 'POST', body: JSON.stringify({ kind: 'reminder' }) }); msg.textContent = '已发出。查理账号右下角约 15 秒内弹出提醒。'; }
+  catch (e) { msg.textContent = '失败：' + e.message; }
+});
+$('emergencyBtn').onclick = () => busy($('emergencyBtn'), async () => {
+  const msg = $('addTimeMsg');
+  if (!confirm('紧急恢复：杀掉电脑上所有倒计时/锁屏界面进程，清除休息与锁定状态。计时服务继续跑。确定？')) return;
+  msg.textContent = '提交中…';
+  try { await api('/parent/emergency-reset', { method: 'POST', body: '{}' }); msg.textContent = '已发出。电脑约 15 秒内执行，查理重新登录即可。'; }
   catch (e) { msg.textContent = '失败：' + e.message; }
 });
 $('unlockBtn').onclick = () => busy($('unlockBtn'), async () => {
@@ -254,9 +287,15 @@ $('limitBtn').onclick = async () => {
     await refresh();
   } catch (e) { alert(e.message); }
 };
-// Restore session on reload (password only, kept in sessionStorage).
-(() => { const t = sessionStorage.getItem('ato-token');
-  if (base && t) { $('parentPassword').value = t; $('loginBtn').click(); } })();
+// Restore session on reload: sessionStorage first, then the
+// remembered password in localStorage (记住密码 checkbox).
+(() => { const t = sessionStorage.getItem('ato-token')
+    || localStorage.getItem('ato-token');
+  if (base && t) {
+    $('parentPassword').value = t;
+    if (localStorage.getItem('ato-token')) $('rememberPw').checked = true;
+    $('loginBtn').click();
+  } })();
 </script>
 </body>
 </html>

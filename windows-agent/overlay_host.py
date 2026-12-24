@@ -26,10 +26,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from display_state import default_display_state_path, monotonic_ms
+from display_state import (default_display_state_path, monotonic_ms,
+                           read_display_on)
 from overlay import CountdownOverlay, start_display_power_watcher
 from pin_pipe import (query_lockout_status_via_pipe,
-                      rest_unlock_via_pipe, verify_pin_via_pipe)
+                      report_display_via_pipe, rest_unlock_via_pipe,
+                      verify_pin_via_pipe)
 from service_status import (default_lock_path, default_lock_ui_path,
                             default_status_path, load_lock_marker,
                             load_service_status, lock_is_active,
@@ -83,7 +85,7 @@ def lockout_status_via_pipe(query_fn=query_lockout_status_via_pipe):
 
 def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
               lock_ui_path=None, pin_attempt_fn=None,
-              lockout_status_fn=None) -> None:
+              lockout_status_fn=None, watcher=None) -> None:
     """One poll cycle: refresh the countdown from status.json, show /
     dismiss the lock screen from lock.json, and report whether the
     lock screen is up (lock-UI heartbeat) so the service's re-lock
@@ -94,6 +96,15 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
         pin_attempt_fn = pin_attempt_via_pipe
     if lockout_status_fn is None:
         lockout_status_fn = lockout_status_via_pipe
+    try:
+        import threading as _th
+        if watcher is not None:
+            if watcher._is_foreground_session():
+                _th.Thread(target=report_display_via_pipe,
+                           args=(watcher.display_on,),
+                           kwargs={"timeout_s": 0.3}, daemon=True).start()
+    except Exception:
+        pass
     try:
         status = load_service_status(status_path)
     except Exception:
@@ -112,6 +123,12 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                 overlay.show_rest_reminder(reminder)
             elif not reminder:
                 overlay._last_rest_reminder = 0
+            warn = status.get("warn_minutes", 0)
+            if warn and warn != getattr(overlay, "_last_warn", 0):
+                overlay._last_warn = warn
+                overlay.warn(warn * 60)
+            elif not warn:
+                overlay._last_warn = 0
         else:
             overlay.set_unknown()
     except Exception:
@@ -124,6 +141,18 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
         if lock_is_active(marker, now_mono_ms):
             if getattr(overlay, "cover_shown", False):
                 overlay.dismiss_black_cover()
+            # Hotplug: monitor layout changed while locked -> rebuild
+            # lock covers so a newly plugged screen is not uncovered.
+            try:
+                from winapi import list_monitor_rects as _rects
+                _sig = tuple(sorted(_rects()))
+                if _sig and overlay.lock_shown and getattr(
+                        overlay, "_lock_rect_sig", None) != _sig:
+                    overlay.dismiss_lock()
+                elif _sig and not overlay.lock_shown:
+                    overlay._lock_rect_sig = _sig
+            except Exception:
+                pass
             if not overlay.lock_shown:
                 def _rest_status():
                     st = load_service_status(status_path)
@@ -136,9 +165,16 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                     reply = rest_unlock_via_pipe()
                     return bool(reply and reply.get("result") == "granted")
 
+                _st = load_service_status(status_path) or {}
+                if _st.get("resting"):
+                    _title = "强制休息中"
+                elif int(_st.get("remaining_seconds", 0)) > 0:
+                    _title = "家长已锁定电脑"
+                else:
+                    _title = "今天的时间用完了"
                 overlay.show_lock(pin_attempt_fn,
                                   lockout_status=lockout_status_fn,
-                                  rest_status=_rest_status,
+                                  rest_status=_rest_status, title=_title,
                                   on_rest_unlock=_rest_unlock)
         elif overlay.lock_shown:
             overlay.dismiss_lock()
@@ -178,6 +214,17 @@ def main() -> int:
         return 1
     if not _acquire_single_instance():
         return 0  # another overlay already runs in this session
+    # DPI awareness BEFORE any window: without it Windows virtualizes
+    # coordinates on scaled displays and the countdown lands mid-screen
+    # instead of bottom-right (live photo 2026-12-24).
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
     api = WinApi()
     # The display-power watcher is what makes 熄屏听 actually pause
     # metering: it reports GUID_CONSOLE_DISPLAY_STATE changes to the
@@ -208,7 +255,8 @@ def main() -> int:
 
     def poll():
         poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,
-                  lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms())
+                  lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms(),
+                  watcher=watcher)
         overlay.root.after(1000, poll)
 
     overlay.root.after(1000, poll)

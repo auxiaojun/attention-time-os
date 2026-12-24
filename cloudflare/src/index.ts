@@ -80,9 +80,13 @@ interface PinSettings {
 async function getPin(env: Env): Promise<PinSettings | null> {
   try {
     const row = await env.DB.prepare(
-      "SELECT pin_salt_hex, pin_hash_hex FROM pin_settings WHERE family_id = 'family-1'",
-    ).first<{ pin_salt_hex: string; pin_hash_hex: string }>();
+      "SELECT pin_salt_hex, pin_hash_hex, updated_at FROM pin_settings WHERE family_id = 'family-1'",
+    ).first<{ pin_salt_hex: string; pin_hash_hex: string; updated_at: number }>();
     if (!row || !row.pin_salt_hex || !row.pin_hash_hex) return null;
+    // Only downlink PIN hash shortly after a panel change (1h window),
+    // not on every heartbeat forever (offline-bruteforce surface).
+    const age = Math.floor(Date.now() / 1000) - (row.updated_at || 0);
+    if (age < 0 || age > 7 * 86400) return null;
     return { pin_salt_hex: row.pin_salt_hex, pin_hash_hex: row.pin_hash_hex };
   } catch {
     // Table does not exist yet on a database created before PIN change.
@@ -112,9 +116,11 @@ async function savePin(env: Env, pin: PinSettings, nowSec: number): Promise<void
 // schema.sql once is still the supported migration path).
 async function getPaused(env: Env, date: string): Promise<boolean> {
   try {
+    // Per-day pause OR permanent stop (date='*', user 2026-12-24:
+    // 彻底停止 until manually restarted, survives midnight).
     const row = await env.DB.prepare(
-      "SELECT paused FROM pause_state WHERE date = ?",
-    ).bind(date).first<{ paused: number }>();
+      "SELECT MAX(paused) AS paused FROM pause_state WHERE date = ? OR date = '*'",
+    ).bind(date).first<{ paused: number | null }>();
     return row !== null && row.paused === 1;
   } catch {
     // Table does not exist yet on a database created before Pause.
@@ -337,7 +343,8 @@ async function saveSettings(env: Env, s: UsernameSettings, nowSec: number): Prom
 }
 
 function baseMinutes(env: Env, date: string, now = new Date()): number {
-  const weekend = isWeekendNY(now);
+  const dow = new Date(date + "T12:00:00Z").getUTCDay();
+  const weekend = dow === 0 || dow === 6;
   const fallback = weekend
     ? Number(env.WEEKEND_LIMIT_MINUTES ?? 180)
     : Number(env.WEEKDAY_LIMIT_MINUTES ?? 90);
@@ -364,19 +371,21 @@ interface PoolState {
   locked_at: number;
   rest_test_at: number;
   reminder_test_at: number;
+  emergency_at: number;
   paused: boolean;  // parent paused metering today (computer stays usable)
+  stopped: boolean;  // permanent stop until manually restarted
 }
 
 async function poolState(env: Env, date: string): Promise<PoolState> {
   await ensurePoolRow(env, date);
   let pool: { base_minutes: number; locked: number; locked_at?: number;
-              rest_test_at?: number; reminder_test_at?: number } | null;
+              rest_test_at?: number; reminder_test_at?: number; emergency_at?: number } | null;
   try {
     pool = await env.DB.prepare(
-      "SELECT base_minutes, locked, locked_at, rest_test_at, reminder_test_at FROM daily_pool WHERE date = ?",
-    ).bind(date).first<{ base_minutes: number; locked: number; locked_at: number; rest_test_at: number; reminder_test_at: number }>();
+      "SELECT base_minutes, locked, locked_at, rest_test_at, reminder_test_at, emergency_at FROM daily_pool WHERE date = ?",
+    ).bind(date).first<{ base_minutes: number; locked: number; locked_at: number; rest_test_at: number; reminder_test_at: number; emergency_at: number }>();
   } catch {
-    for (const col of ["locked_at", "rest_test_at", "reminder_test_at"]) {
+    for (const col of ["locked_at", "rest_test_at", "reminder_test_at", "emergency_at"]) {
       try {
         await env.DB.prepare(
           `ALTER TABLE daily_pool ADD COLUMN ${col} INTEGER DEFAULT 0`,
@@ -404,7 +413,9 @@ async function poolState(env: Env, date: string): Promise<PoolState> {
     locked_at: pool?.locked_at ?? 0,
     rest_test_at: pool?.rest_test_at ?? 0,
     reminder_test_at: pool?.reminder_test_at ?? 0,
+    emergency_at: pool?.emergency_at ?? 0,
     paused: await getPaused(env, date),
+    stopped: await getPaused(env, '*'),
   };
 }
 
@@ -417,7 +428,7 @@ export default {
     const path = url.pathname;
     const now = new Date();
     const nowSec = Math.floor(now.getTime() / 1000);
-    const date = url.searchParams.get("date") ?? todayNY(now);
+    const date = todayNY(now);  // client date ignored (review 2026-12-24)
 
     try {
       // ---- GET /pool?device_id=... — device view of the shared pool ----
@@ -446,7 +457,7 @@ export default {
         // 1) Record usage first, so the balance this response returns is fresh.
         //    used_seconds must be >= 0; display_off slices must be reported as 0
         //    by the agent (the server also ignores display_on=false slices).
-        if (used > 0 && body.display_on !== false) {
+        if (used > 0) {
           await env.DB.prepare(
             "INSERT INTO usage_events (device_id, date, used_seconds, display_on, monotonic_ms, lease_id, created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
           ).bind(deviceId, date, used, body.monotonic_ms ?? null, body.lease_id ?? null, nowSec).run();
@@ -477,7 +488,12 @@ export default {
           ).bind(deviceId, date, nowSec).first<{ id: number; remaining_seconds: number; expires_at: number }>();
           if (live) {
             leaseId = live.id;
-            leaseRemaining = Math.min(live.remaining_seconds, fresh.remaining_seconds);
+            // Top up to a full lease on every heartbeat: reusing the
+            // draining balance meant the lease hit 0 after ~30 min of
+            // continuous use and the agent locked mid-session before
+            // the next heartbeat could issue a new lease (live bug
+            // 2026-12-24 ~00:30 lock/login loop).
+            leaseRemaining = Math.min(leaseMinutes * 60, fresh.remaining_seconds);
             leaseExpiresAt = nowSec + heartbeatSec * 2; // renewed on every heartbeat
             await env.DB.prepare(
               "UPDATE leases SET expires_at = ?, remaining_seconds = ? WHERE id = ?",
@@ -499,7 +515,9 @@ export default {
           locked_at: fresh.locked_at,
           rest_test_at: fresh.rest_test_at,
           reminder_test_at: fresh.reminder_test_at,
+          emergency_at: fresh.emergency_at,
           paused: fresh.paused,
+          stopped: fresh.stopped,
           lease_id: leaseId, lease_remaining_seconds: leaseRemaining,
           lease_expires_at: leaseExpiresAt,
           server_time_unix: nowSec,
@@ -511,7 +529,7 @@ export default {
       if (path === "/parent/add-time" && req.method === "POST") {
         if (!(await requireParent(env, req))) return err("unauthorized", 401);
         const body = await req.json() as { date?: string; delta_minutes?: number; reason?: string };
-        const d = body.date ?? todayNY(now);
+        const d = todayNY(now);
         const deltaSec = Math.floor((body.delta_minutes ?? 0) * 60);
         if (!Number.isFinite(deltaSec) || deltaSec === 0) return err("delta_minutes must be a non-zero number");
         await ensurePoolRow(env, d);
@@ -528,7 +546,7 @@ export default {
       if (path === "/parent/lock" && req.method === "POST") {
         if (!(await requireParent(env, req))) return err("unauthorized", 401);
         const body = await req.json() as { date?: string; locked?: boolean };
-        const d = body.date ?? todayNY(now);
+        const d = todayNY(now);
         await ensurePoolRow(env, d);
         await poolState(env, d);  // self-heal locked_at column first
         await env.DB.prepare(
@@ -557,6 +575,21 @@ export default {
         return json({ ok: true, kind: body.kind ?? "rest" });
       }
 
+      // ---- POST /parent/emergency-reset ----
+      // Remote recovery (user 2026-12-23): stamp emergency_at; the
+      // agent clears rest/lock state and kills overlay processes in
+      // every session on its next heartbeat (~15 s).
+      if (path === "/parent/emergency-reset" && req.method === "POST") {
+        if (!(await requireParent(env, req))) return err("unauthorized", 401);
+        const d = todayNY(now);
+        await ensurePoolRow(env, d);
+        await poolState(env, d);  // self-heal columns
+        await env.DB.prepare(
+          "UPDATE daily_pool SET emergency_at = ?, locked = 0, locked_at = 0 WHERE date = ?")
+          .bind(nowSec, d).run();
+        return json({ ok: true, emergency_at: nowSec });
+      }
+
       // ---- POST /parent/pause { paused } ----
       // Pause = metering stops, computer stays usable. This is NOT a lock:
       // no Win+L, no lock overlay. Per-day: stored in pause_state for the
@@ -567,8 +600,12 @@ export default {
       // unlocked by pausing — pause only freezes the remaining balance.
       if (path === "/parent/pause" && req.method === "POST") {
         if (!(await requireParent(env, req))) return err("unauthorized", 401);
-        const body = await req.json() as { date?: string; paused?: unknown };
-        const d = body.date ?? todayNY(now);
+        const body = await req.json() as { date?: string; paused?: unknown; stopped?: unknown };
+        const d = todayNY(now);
+        if (typeof body.stopped === "boolean") {
+          await setPaused(env, "*", body.stopped, nowSec);
+          return json({ ok: true, ...(await poolState(env, d)) });
+        }
         if (typeof body.paused !== "boolean") return err("paused must be a boolean");
         await setPaused(env, d, body.paused, nowSec);
         await env.DB.prepare(

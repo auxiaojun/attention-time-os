@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import struct
 import tempfile
 import time
@@ -163,7 +164,7 @@ def write_display_state(path: str, on: bool, now_mono_ms: int,
     if idle_ms is not None:
         data["idle_ms"] = max(0, int(idle_ms))
     payload = json.dumps(data, sort_keys=True).encode()
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     with open(tmp, "wb") as f:
         f.write(payload)
     os.replace(tmp, path)
@@ -175,7 +176,7 @@ def load_display_report(path: str) -> dict | None:
     check here — see display_on_from_report."""
     try:
         with open(path, "rb") as f:
-            data = json.loads(f.read())
+            data = json.loads(f.read(65537))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):

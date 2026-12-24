@@ -104,6 +104,13 @@ def parse_pin_request(data: bytes) -> dict | None:
         if set(obj.keys()) != {"action"}:
             return None
         return {"action": "rest_unlock"}
+    if action == "display_report":
+        if set(obj.keys()) != {"action", "display_on"}:
+            return None
+        if not isinstance(obj.get("display_on"), bool):
+            return None
+        return {"action": "display_report",
+                "display_on": obj["display_on"]}
     if action == "verify":
         if set(obj.keys()) != {"action", "pin"}:
             return None
@@ -160,7 +167,7 @@ def decide_pin_reply(verified: bool, locked: bool,
 
 
 def handle_pin_request(data: bytes, verify_fn, lockout_status_fn,
-                       rest_unlock_fn=None) -> bytes:
+                       rest_unlock_fn=None, display_report_fn=None) -> bytes:
     """Serve one request (server side). ``verify_fn(pin) -> bool`` is
     the choke point (Agent.try_parent_pin: PBKDF2 + lockout).
     ``lockout_status_fn() -> (locked: bool, seconds: int)``.
@@ -174,6 +181,14 @@ def handle_pin_request(data: bytes, verify_fn, lockout_status_fn,
     req = parse_pin_request(data)
     if req is None:
         return build_pin_reply("denied")
+    if req["action"] == "display_report":
+        if display_report_fn is None:
+            return build_pin_reply("denied")
+        try:
+            ok = display_report_fn(req["display_on"])
+        except Exception:
+            ok = False
+        return build_pin_reply("granted" if ok else "denied")
     if req["action"] == "rest_unlock":
         if rest_unlock_fn is None:
             return build_pin_reply("denied")
@@ -254,6 +269,22 @@ def _load_win32():
         ctypes.POINTER(wintypes.DWORD)]
     kernel32.WaitNamedPipeW.restype = wintypes.BOOL
     kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    kernel32.GetNamedPipeServerProcessId.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+    kernel32.GetNamedPipeClientProcessId.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+    kernel32.ProcessIdToSessionId.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
@@ -287,13 +318,15 @@ class PinPipeServer:
         self._verify_fn = None
         self._lockout_status_fn = None
 
-    def start(self, verify_fn, lockout_status_fn, rest_unlock_fn=None) -> bool:
+    def start(self, verify_fn, lockout_status_fn, rest_unlock_fn=None,
+              display_report_fn=None) -> bool:
         import os
         if os.name != "nt":
             return False
         self._verify_fn = verify_fn
         self._lockout_status_fn = lockout_status_fn
         self._rest_unlock_fn = rest_unlock_fn
+        self._display_report_fn = display_report_fn
         self._stop.clear()
         self._thread = threading.Thread(target=self._serve, daemon=True,
                                         name="pin-pipe-server")
@@ -342,7 +375,7 @@ class PinPipeServer:
         kernel32, advapi32, _ = loaded
         if kernel32 is None:
             return
-        PIPE_ACCESS_DUPLEX = 0x00000003
+        PIPE_ACCESS_DUPLEX = 0x00000003 | 0x00080000  # FIRST_PIPE_INSTANCE
         PIPE_TYPE_MESSAGE = 0x00000004
         PIPE_READMODE_MESSAGE = 0x00000002
         PIPE_WAIT = 0x00000000
@@ -409,9 +442,14 @@ class PinPipeServer:
                     if not ok or read.value == 0:
                         break
                     raw += buf.raw[:read.value]
+                disp_fn = getattr(self, "_display_report_fn", None)
+                _req = parse_pin_request(raw)
+                if _req and _req.get("action") == "display_report" \
+                        and not _client_is_overlay(kernel32, handle):
+                    disp_fn = None
                 result["reply"] = handle_pin_request(
                     raw, self._verify_fn, self._lockout_status_fn,
-                    getattr(self, "_rest_unlock_fn", None))
+                    getattr(self, "_rest_unlock_fn", None), disp_fn)
             except Exception:
                 result["reply"] = None
 
@@ -449,13 +487,34 @@ def _pipe_roundtrip(request: bytes, pipe_name: str,
     handle = INVALID_HANDLE_VALUE
     while time.monotonic() < deadline:
         handle = kernel32.CreateFileW(
-            pipe_name, GENERIC_READ_WRITE, 0, None, OPEN_EXISTING, 0, None)
+            pipe_name, GENERIC_READ_WRITE, 0, None, OPEN_EXISTING,
+            0x00100000 | 0x00010000, None)  # SQOS present+identification
         if handle != INVALID_HANDLE_VALUE and handle:
             break
         handle = INVALID_HANDLE_VALUE
         if not kernel32.WaitNamedPipeW(pipe_name, 200):
             time.sleep(0.1)
     if handle == INVALID_HANDLE_VALUE or not handle:
+        return None
+    # Verify server identity before sending PIN (pipe squat fix):
+    # server process must be in session 0 (SYSTEM service).
+    try:
+        import ctypes as _ct
+        pid = wintypes.DWORD(0)
+        if not kernel32.GetNamedPipeServerProcessId(
+                handle, _ct.byref(pid)):
+            kernel32.CloseHandle(handle)
+            return None
+        sess = wintypes.DWORD(0xFFFFFFFF)
+        kernel32.ProcessIdToSessionId(pid.value, _ct.byref(sess))
+        if pid.value == 0 or sess.value != 0:
+            kernel32.CloseHandle(handle)
+            return None
+    except Exception:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
         return None
     try:
         written = wintypes.DWORD(0)
@@ -532,3 +591,48 @@ def rest_unlock_via_pipe(pipe_name: str = PIPE_NAME,
     if raw is None:
         return None
     return parse_pin_reply(raw)
+
+
+def report_display_via_pipe(display_on: bool,
+                            pipe_name: str = PIPE_NAME,
+                            timeout_s: float = 2.0) -> bool:
+    """Overlay -> service display report over the pipe (replaces
+    unauthenticated display_state.json as the trusted channel)."""
+    try:
+        req = (json.dumps({"action": "display_report",
+                           "display_on": bool(display_on)}) + "\n").encode()
+        raw = _pipe_roundtrip(req, pipe_name, timeout_s)
+        if not raw:
+            return False
+        return json.loads(raw.decode()).get("result") == "granted"
+    except Exception:
+        return False
+
+
+def _client_is_overlay(kernel32, handle) -> bool:
+    """True only if pipe client process image is the overlay exe."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pid = wintypes.DWORD(0)
+        if not kernel32.GetNamedPipeClientProcessId(
+                handle, ctypes.byref(pid)) or pid.value == 0:
+            return False
+        proc = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not proc:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if not kernel32.QueryFullProcessImageNameW(
+                    proc, 0, buf, ctypes.byref(size)):
+                return False
+            import os as _os, sys as _sys
+            expected = _os.path.join(
+                _os.path.dirname(_os.path.abspath(_sys.executable)),
+                "AttentionTimeOverlay.exe")
+            return buf.value.lower() == expected.lower()
+        finally:
+            kernel32.CloseHandle(proc)
+    except Exception:
+        return False
