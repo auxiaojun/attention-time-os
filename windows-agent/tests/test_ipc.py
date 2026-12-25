@@ -32,7 +32,7 @@ from service_status import (STATUS_KEYS, default_lock_path,
 
 def _status_kwargs(**over):
     kw = {"remaining_seconds": 1800, "paused": False, "locked": False,
-          "date": "2026-12-06", "agent_version": "0.9.4",
+          "date": "2026-12-06", "agent_version": "0.9.9",
           "now_mono_ms": 100_000}
     kw.update(over)
     return kw
@@ -50,7 +50,7 @@ class TestServiceStatusFile(unittest.TestCase):
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertEqual(st["date"], "2026-12-06")
-        self.assertEqual(st["agent_version"], "0.9.4")
+        self.assertEqual(st["agent_version"], "0.9.9")
         self.assertEqual(st["monotonic_ms"], 100_000)
 
     def test_no_sensitive_keys_ever_written(self):
@@ -296,7 +296,7 @@ class TestAgentWritesStatusAndLock(unittest.TestCase):
         self.assertIsNotNone(st)
         self.assertEqual(st["remaining_seconds"], agent.state.remaining)
         self.assertEqual(st["date"], agent.state.date)
-        self.assertEqual(st["agent_version"], "0.9.4")
+        self.assertEqual(st["agent_version"], "0.9.9")
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertTrue(status_is_fresh(st, agent.api.monotonic_ms()))
@@ -610,7 +610,8 @@ class TestAgentRelockGate(unittest.TestCase):
     def test_relocks_when_no_lock_screen(self):
         tmp = tempfile.mkdtemp()
         agent = self._make_agent(tmp)
-        # Workstation unlocked (api locked=False), no heartbeat file.
+        self.assertFalse(agent._should_relock())  # grace
+        agent._relock_grace_since -= 11
         self.assertTrue(agent._should_relock())
 
     def test_paused_while_lock_screen_up(self):
@@ -624,7 +625,9 @@ class TestAgentRelockGate(unittest.TestCase):
         agent = self._make_agent(tmp)
         agent._pipe_display_report(True, lock_ui_up=True)
         self.assertFalse(agent._should_relock())
-        agent._pipe_lock_ui_at -= 6  # overlay dead ~4 s: stale
+        agent._pipe_lock_ui_at -= 6
+        self.assertFalse(agent._should_relock())  # grace
+        agent._relock_grace_since -= 11
         self.assertTrue(agent._should_relock())
 
     def test_resumes_when_lock_screen_dismissed(self):
@@ -632,6 +635,8 @@ class TestAgentRelockGate(unittest.TestCase):
         agent = self._make_agent(tmp)
         write_lock_ui_heartbeat(agent.lock_ui_path, shown=False,
                                 now_mono_ms=1000)
+        self.assertFalse(agent._should_relock())  # grace
+        agent._relock_grace_since -= 11
         self.assertTrue(agent._should_relock())
 
     def test_no_relock_while_workstation_locked_or_parent_mode(self):

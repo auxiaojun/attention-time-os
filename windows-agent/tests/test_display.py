@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.9.4")
+        self.assertEqual(APP_VERSION, "0.9.9")
         self.assertIsNotNone(ov.version_label)
 
     def test_countdown_on_every_monitor(self):
@@ -235,7 +235,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.9.4" in t for t in texts))
+            self.assertTrue(any("v0.9.9" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message
@@ -271,7 +271,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
 
 
 class TestIdleReport(unittest.TestCase):
-    """v0.9.4: the overlay reports user-session idle in the display
+    """v0.9.9: the overlay reports user-session idle in the display
     report; the SYSTEM service cannot measure console idle itself."""
 
     def setUp(self):
@@ -362,7 +362,7 @@ class TestOverlayTaskSettings(unittest.TestCase):
 
 
 class TestWatcherForegroundGate(unittest.TestCase):
-    """Parallel overlays (v0.9.4): only the foreground session's
+    """Parallel overlays (v0.9.9): only the foreground session's
     watcher may write the shared display report."""
 
     def test_background_session_does_not_write(self):
@@ -423,7 +423,7 @@ class TestAwakeHold(unittest.TestCase):
 
 
 class TestManualOff(unittest.TestCase):
-    """Black-cover 熄屏听 (v0.9.4): manual off report must not be
+    """Black-cover 熄屏听 (v0.9.9): manual off report must not be
     flipped back by OS display notifications while cover is up."""
 
     def test_manual_off_ignores_os_notifications(self):

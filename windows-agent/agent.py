@@ -580,7 +580,7 @@ class Agent:
                 self.state.rest_until_mono_ms = (
                     self.api.monotonic_ms() + REST_SECONDS * 1000)
                 self.store.save(self.state)
-                self.do_lock()
+                self.do_lock(disconnect=False)
         elif not self._resting() and self.state.streak_seconds > 0:
             # A real break (screen off / paused / away) of 10+ min
             # resets the streak, same as completing the forced rest.
@@ -630,19 +630,19 @@ class Agent:
             # lock screen (button now clickable) — disconnecting here
             # made login loop forever, Charlie could never click
             # 休息好了 (live bug 2026-12-23 evening).
-            self.do_lock(disconnect=self._rest_remaining_seconds() > 0
-                         and not self._lock_ui_fresh())
+            self.do_lock(disconnect=False)
         elif should_lock(self.state.remaining, self.state.lease_remaining_seconds,
                        eff_parent_locked, charlie, display_on,
                        lease_issued=self.state.lease_id is not None or self._safe_mode,
                        paused=paused, parent_mode=self.parent_mode):
-            self.do_lock(disconnect=not self._lock_ui_fresh())
+            self.do_lock(disconnect=False)
         elif self.locked and self.state.remaining > 0 \
                 and not eff_parent_locked and not self._resting():
             # Remote add-time cleared the lock: the overlay is dismissed by
             # the UI thread when it next polls; here we just clear the flag.
             self.locked = False
             self._disconnected = False
+            self._relock_grace_since = None
         # Publish status + lock signal for the production overlay every
         # tick (1 s): the overlay polls status.json for the countdown
         # and lock.json for the lock screen. The in-process overlay
@@ -660,6 +660,8 @@ class Agent:
         if self.locked and (not disconnect
                             or getattr(self, "_disconnected", False)):
             return
+        if not self.locked:
+            self._relock_grace_since = None
         self.locked = True
         if disconnect:
             self._disconnected = True
@@ -715,15 +717,27 @@ class Agent:
         workstation is unlocked, parent mode is not on, AND the
         LockScreen is not currently up (no fresh lock-UI heartbeat).
         """
+        if self.api.is_workstation_locked():
+            self._relock_grace_since = None
+            return False
         if not self.locked or not self.is_charlie():
             return False
         if self.state.paused:
-            return False  # stopped/paused: never relock
-        if self._resting() and self._rest_remaining_seconds() == 0:
-            return False  # waiting for the 休息好了 button click
-        if self.api.is_workstation_locked() or self.parent_mode:
             return False
-        return not self._lock_ui_fresh()
+        if self._resting() and self._rest_remaining_seconds() == 0:
+            return False
+        if self.parent_mode:
+            return False
+        if self._lock_ui_fresh():
+            return False
+        # Grace budget per lock episode: overlay needs seconds
+        # after login; fresh reports pause but never refill.
+        now = time.monotonic()
+        since = getattr(self, "_relock_grace_since", None)
+        if since is None:
+            self._relock_grace_since = now
+            return False
+        return now - since > 10
 
     def _lock_ui_fresh(self) -> bool:
         """True while the overlay reports the LockScreen is up (fresh
@@ -940,7 +954,7 @@ class Agent:
                         self.state.rest_until_mono_ms = (
                             self.api.monotonic_ms() + REST_SECONDS * 1000)
                         if self.is_charlie() and not self.parent_mode:
-                            self.do_lock()
+                            self.do_lock(disconnect=False)
                 reminder_test_at = resp.get("reminder_test_at")
                 if isinstance(reminder_test_at, int) and \
                         reminder_test_at > self.state.last_reminder_test_at:
