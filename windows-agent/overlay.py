@@ -481,7 +481,7 @@ class CountdownOverlay:
             windows = [self.root]
             sw, sh = (self.root.winfo_screenwidth(),
                       self.root.winfo_screenheight())
-            positions = [(sw - 300 - 16, sh - 84 - 48)]
+            positions = [(sw - 300 - 16, sh // 2 - 42)]
         else:
             self.root.withdraw()
             windows = []
@@ -489,7 +489,7 @@ class CountdownOverlay:
             for (x, y, mw, mh) in rects:
                 win = tk.Toplevel(self.root)
                 windows.append(win)
-                positions.append((x + mw - 300 - 16, y + mh - 84 - 48))
+                positions.append((x + mw - 300 - 16, y + mh // 2 - 42))
         for win, (px, py) in zip(windows, positions):
             # NOT topmost (user 2026-12-23): the countdown sits below
             # normal windows — opening Chrome covers it, closing
