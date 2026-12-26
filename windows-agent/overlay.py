@@ -1050,14 +1050,13 @@ class CountdownOverlay:
         lock = self._lock
         if lock is None or lock.closed:
             return
-        try:
-            lock.root.after(0, lock.destroy)
-        except Exception:
-            pass
+        # Flag, not cross-Tcl after(): LockScreen._refresh_rest (its own
+        # loop) destroys itself — thread-safe (v0.9.25).
+        lock._dismiss_requested = True
 
     def show_rest_reminder(self, minutes: int) -> None:
         """Bottom-right clear reminder: forced rest in X minutes
-        (30/20/10, user spec 2026-12-23). Auto-dismiss 30 s."""
+        (30/20/10/1, user spec 2026-12-23 + Charlie 2026-12-26). Auto-dismiss 30 s."""
         top = tk.Toplevel(self.root)
         top.title("休息提醒")
         top.attributes("-topmost", True)
@@ -1120,6 +1119,7 @@ class LockScreen:
         self.rest_status = rest_status
         self.on_rest_unlock = on_rest_unlock
         self.closed = False
+        self._dismiss_requested = False
         self._lockout_after_id = None
         self.root = tk.Tk()
         self.root.title(title)
@@ -1196,6 +1196,9 @@ class LockScreen:
             return False, 0
 
     def _refresh_rest(self) -> None:
+        if getattr(self, "_dismiss_requested", False) and not self.closed:
+            self.destroy()
+            return
         resting, remaining = self._rest()
         if resting:
             self.title_label.config(text="休息时间")
@@ -1213,7 +1216,10 @@ class LockScreen:
         if not self.closed:
             try:
                 self.root.lift()
-                self.entry.focus_force()
+                # Don't steal focus every second when the green rest
+                # button is clickable (keyboard Space/Enter, v0.9.25).
+                if not (resting and remaining == 0):
+                    self.entry.focus_force()
             except Exception:
                 pass
             try:
@@ -1225,13 +1231,30 @@ class LockScreen:
         if self.on_rest_unlock is None:
             return
         try:
-            granted = self.on_rest_unlock()
+            self.rest_btn.config(state="disabled", text="解锁中...")
         except Exception:
-            granted = False
-        if granted is True or granted == "granted":
+            pass
+        try:
+            result = self.on_rest_unlock()
+        except Exception:
+            result = "unavailable"
+        if result is True or result == "granted":
             self.destroy()
+            return
+        try:
+            self.rest_btn.config(text="休息好了，解锁继续")
+        except Exception:
+            pass
+        if result == "unavailable":
+            self.msg.config(
+                text="服务未响应，请重试或输入家长 PIN / 用家长面板恢复。")
         else:
-            self._refresh_rest()
+            self.msg.config(text="休息尚未结束，请稍后再试。")
+        try:
+            _write_ov_diag(ov_last_ev=f"rest_unlock:{result}")
+        except Exception:
+            pass
+        self._refresh_rest()
 
     def _lockout(self) -> tuple[bool, int]:
         """Current lockout state, or (False, 0) if unavailable / not locked."""

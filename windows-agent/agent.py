@@ -134,6 +134,25 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(BASE_DIR, "state.bin")
 TICK_SECONDS = 1
 SYNC_SECONDS = 15  # panel actions (lock/add-time/pause) land within ~15 s
+SYNC_RETRY_DELAY_SECONDS = 2.5  # one short-backoff retry after a failed sync
+
+
+def next_sync_deadline(deadline: float, now: float,
+                       interval: float = SYNC_SECONDS) -> float:
+    """Advance a fixed-cadence deadline past `now` (v0.9.26).
+
+    The sync loop schedules against absolute deadlines so the time a
+    heartbeat itself takes (up to the 10 s request timeout, plus the
+    retry) is deducted from the wait instead of added to it — the old
+    sleep(15)-then-sync loop drifted to a 25-50 s effective period,
+    which is why an emergency reset could take ~1 minute to land.
+    Missed beats are skipped, not caught up in a burst: after a long
+    offline timeout+retry the next attempt waits for the next beat.
+    """
+    deadline += interval
+    while deadline <= now:
+        deadline += interval
+    return deadline
 
 
 def load_config(path: str = CONFIG_PATH) -> dict:
@@ -821,9 +840,11 @@ class Agent:
         if self.is_charlie():
             self.tick()
 
-    def sync(self) -> None:
+    def sync(self) -> bool:
         """Heartbeat. On failure (offline) keep counting against the lease;
-        the lease is the only spendable credit while offline."""
+        the lease is the only spendable credit while offline.
+        Returns True only on an ok response (v0.9.26, drives the sync
+        loop's one short-backoff retry)."""
         self._last_sync = time.monotonic()  # attempt, not success
         try:
             with self._state_lock:
@@ -894,10 +915,10 @@ class Agent:
                 sent_used, _hb_display_on,
                 self.api.monotonic_ms(), sent_lease_id, diag=diag)
         except Exception:
-            return  # offline/bad response: lease enforcement continues
+            return False  # offline/bad response: lease enforcement continues
         with self._state_lock:
             if not isinstance(resp, dict):
-                return
+                return False
             self._last_sync = time.monotonic()
             if resp.get("ok"):
                 self._used_since_sync = max(0, self._used_since_sync - sent_used)
@@ -1030,6 +1051,7 @@ class Agent:
                         self.state.parent_lock_suppressed = False
                     self.parent_mode = False
                     self.locked = False
+                    self._write_status()
                     self._write_lock_marker()
                     self._emergency_kill_pending = True
                 self.store.save(self.state)
@@ -1048,6 +1070,7 @@ class Agent:
                         capture_output=True, timeout=10)
                 except Exception:
                     pass
+        return bool(resp.get("ok"))
 
     def _warn(self, threshold_seconds: int) -> None:
         if threshold_seconds in self.state.warnings_fired:
@@ -1087,16 +1110,36 @@ class Agent:
                 print(f"warning: tick failed ({exc})", file=sys.stderr)
             time.sleep(TICK_SECONDS)
 
+    def _sync_with_retry(self) -> None:
+        """One heartbeat; on failure wait SYNC_RETRY_DELAY_SECONDS and
+        retry exactly once (v0.9.26). A single transient timeout used
+        to cost a whole extra 15 s cycle before panel actions (lock /
+        add-time / emergency reset) could land."""
+        try:
+            if self.sync():
+                return
+        except Exception as exc:
+            print(f"warning: sync failed ({exc})", file=sys.stderr)
+        if self._stop.wait(SYNC_RETRY_DELAY_SECONDS):
+            return
+        try:
+            self.sync()
+        except Exception as exc:
+            print(f"warning: sync retry failed ({exc})", file=sys.stderr)
+
     def _sync_loop(self) -> None:
         # Network on its own thread: offline heartbeat must not starve
         # the 1s tick (review 2026-12-24: ~11s wall credited as 1s,
         # lock marker stale, lock screen flicker).
+        # Fixed cadence (v0.9.26): schedule against absolute deadlines
+        # so heartbeat duration is deducted from the wait, not added.
+        deadline = time.monotonic() + SYNC_SECONDS
         while not self._stop.is_set():
-            time.sleep(SYNC_SECONDS)
-            try:
-                self.sync()
-            except Exception as exc:
-                print(f"warning: sync failed ({exc})", file=sys.stderr)
+            delay = deadline - time.monotonic()
+            if delay > 0 and self._stop.wait(delay):
+                break
+            self._sync_with_retry()
+            deadline = next_sync_deadline(deadline, time.monotonic())
 
     def stop(self) -> None:
         self._stop.set()

@@ -83,6 +83,21 @@ def lockout_status_via_pipe(query_fn=query_lockout_status_via_pipe):
     return bool(status[0]), max(0, int(status[1]))
 
 
+def rest_unlock_result(reply) -> str:
+    """Map rest-unlock pipe reply: granted / denied / unavailable
+    (pipe down is NOT 'rest not over' — v0.9.25)."""
+    if reply is None:
+        return "unavailable"
+    return "granted" if reply.get("result") == "granted" else "denied"
+
+
+def rest_status_value(st, now_mono_ms) -> tuple[bool, int]:
+    if not status_is_fresh(st, now_mono_ms):
+        return False, 0
+    return (bool(st.get("resting")),
+            int(st.get("rest_remaining_seconds", 0)))
+
+
 def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
               lock_ui_path=None, pin_attempt_fn=None,
               lockout_status_fn=None, watcher=None) -> None:
@@ -105,7 +120,7 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             overlay.set_remaining(status["remaining_seconds"],
                                   status["paused"],
                                   status.get("parent_mode", False))
-            # Forced-rest reminder (30/20/10 min): status carries the
+            # Forced-rest reminder (30/20/10/1 min): status carries the
             # minutes for 30 s; toast once per new value.
             reminder = status.get("rest_reminder_minutes", 0)
             if reminder and reminder != getattr(
@@ -150,15 +165,11 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                 pass
             if not overlay.lock_shown:
                 def _rest_status():
-                    st = load_service_status(status_path)
-                    if st is None:
-                        return False, 0
-                    return (bool(st.get("resting")),
-                            int(st.get("rest_remaining_seconds", 0)))
+                    return rest_status_value(
+                        load_service_status(status_path), monotonic_ms())
 
                 def _rest_unlock():
-                    reply = rest_unlock_via_pipe()
-                    return bool(reply and reply.get("result") == "granted")
+                    return rest_unlock_result(rest_unlock_via_pipe())
 
                 _st = load_service_status(status_path) or {}
                 if _st.get("resting"):
@@ -194,7 +205,7 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                            args=(watcher.display_on if watcher else True,
                                  bool(getattr(overlay, "lock_shown",
                                               False))),
-                           kwargs={"timeout_s": 0.3}, daemon=True).start()
+                           kwargs={"timeout_s": 0.5}, daemon=True).start()
     except Exception:
         pass
 

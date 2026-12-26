@@ -49,7 +49,7 @@ PIPE_NAME = r"\\.\pipe\AttentionTimeOS"
 # SDDL: BU (Builtin Users) read+write, SY + BA full control. The
 # service (SYSTEM) creates the pipe; the overlay (Charlie, standard
 # user) connects as BU.
-PIPE_SDDL = "D:(A;;GRGW;;;BU)(A;;GA;;;SY)(A;;GA;;;BA)"
+PIPE_SDDL = "O:SYD:(A;;GRGW;;;BU)(A;;GA;;;SY)(A;;GA;;;BA)"
 
 MAX_REQUEST_BYTES = 1024
 CONNECTION_TIMEOUT_S = 2.0  # a connected-but-silent client is aborted
@@ -305,7 +305,61 @@ def _load_win32():
         ctypes.POINTER(wintypes.DWORD)]
     kernel32.LocalFree.restype = wintypes.HANDLE
     kernel32.LocalFree.argtypes = [wintypes.HANDLE]
+    # GetSecurityInfo returns the Win32 error code directly (0 = ok),
+    # NOT a BOOL + GetLastError (v0.9.25 owner-SID pipe verification).
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     return kernel32, advapi32, wintypes
+
+
+TRUSTED_SERVER_OWNER_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
+
+
+def _is_trusted_server_owner_sid(sid_str) -> bool:
+    return isinstance(sid_str, str) and sid_str in TRUSTED_SERVER_OWNER_SIDS
+
+
+def _verify_pipe_server_owner(kernel32, advapi32, wintypes, handle):
+    """Verify connected pipe handle is owned by SYSTEM/Administrators.
+
+    Works for standard users: querying the pipe object's owner needs
+    only READ_CONTROL (inside GENERIC_READ), unlike
+    ProcessIdToSessionId on the SYSTEM process, which a standard user
+    cannot open (ERROR_ACCESS_DENIED 5 — root cause of the dead
+    rest-unlock button, v0.9.25). Returns (ok, stage, err)."""
+    import ctypes
+    SE_FILE_OBJECT = 1
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    owner_sid = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = int(advapi32.GetSecurityInfo(
+        handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+        ctypes.byref(owner_sid), None, None, None, ctypes.byref(sd)))
+    if rc != 0 or not owner_sid.value:
+        if sd.value:
+            kernel32.LocalFree(sd)
+        return False, "srv_owner_info", rc
+    sid_str_ptr = ctypes.c_void_p()
+    try:
+        if not advapi32.ConvertSidToStringSidW(
+                owner_sid, ctypes.byref(sid_str_ptr)) or not sid_str_ptr.value:
+            return False, "srv_owner_sid_str", int(kernel32.GetLastError())
+        sid_str = ctypes.wstring_at(sid_str_ptr.value)
+        if not _is_trusted_server_owner_sid(sid_str):
+            return False, f"srv_owner:{sid_str}", 0
+        return True, "ok", 0
+    finally:
+        if sid_str_ptr.value:
+            kernel32.LocalFree(sid_str_ptr)
+        if sd.value:
+            kernel32.LocalFree(sd)
 
 
 class PinPipeServer:
@@ -529,8 +583,8 @@ def _pipe_roundtrip_ex(request: bytes, pipe_name: str,
     if os.name != "nt":
         return None, "non_nt", 0
     loaded = _load_win32()
-    kernel32, _, wintypes = loaded
-    if kernel32 is None:
+    kernel32, advapi32, wintypes = loaded
+    if kernel32 is None or advapi32 is None:
         return None, "no_win32", 0
     import ctypes
     GENERIC_READ_WRITE = 0xC0000000
@@ -552,14 +606,10 @@ def _pipe_roundtrip_ex(request: bytes, pipe_name: str,
     if handle == INVALID_HANDLE_VALUE or not handle:
         return None, "create_file", last_err
     try:
-        pid = wintypes.DWORD(0)
-        if not kernel32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
-            return None, "srv_pid", int(kernel32.GetLastError())
-        sess = wintypes.DWORD(0xFFFFFFFF)
-        if not kernel32.ProcessIdToSessionId(pid.value, ctypes.byref(sess)):
-            return None, "srv_sess_query", int(kernel32.GetLastError())
-        if pid.value == 0 or sess.value != 0:
-            return None, f"srv_sess:{sess.value}", int(pid.value)
+        ok_owner, owner_stage, owner_err = _verify_pipe_server_owner(
+            kernel32, advapi32, wintypes, handle)
+        if not ok_owner:
+            return None, owner_stage, owner_err
         written = wintypes.DWORD(0)
         if not kernel32.WriteFile(handle, request, len(request),
                                   ctypes.byref(written), None):
@@ -634,10 +684,20 @@ def rest_unlock_via_pipe(pipe_name: str = PIPE_NAME,
     """Ask the service to end the forced rest (granted only after the
     rest elapsed). Returns parsed reply or None if pipe unavailable."""
     try:
-        raw = _pipe_roundtrip(build_rest_unlock_request(), pipe_name, timeout_s)
+        raw, stage, err = _pipe_roundtrip_ex(
+            build_rest_unlock_request(), pipe_name, timeout_s)
     except Exception:
         return None
     if raw is None:
+        try:
+            from diag_log import log_event
+            from overlay import _write_ov_diag
+            log_event("overlay", "pipe_client_fail",
+                      stage=f"rest:{stage}", err=int(err))
+            _write_ov_diag(ov_pipe_fail_stage=f"rest:{stage}",
+                           ov_pipe_fail_err=int(err))
+        except Exception:
+            pass
         return None
     return parse_pin_reply(raw)
 

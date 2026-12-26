@@ -1,4 +1,4 @@
-"""v0.9.24: Dell DDC luminance default + module-level monitor types.
+"""v0.9.25: Dell DDC luminance default + module-level monitor types.
 
 Linux-runnable: a fake ctypes.windll is injected so the real
 _ensure_monitor_win32/_bind_dxva2/set_monitors_power_ddc_detail code
@@ -374,7 +374,7 @@ class TestDefaultsAndVersion(unittest.TestCase):
             self.assertEqual(f.read().count("    overlay.run()\n"), 1)
 
     def test_version_0923(self):
-        self.assertEqual(APP_VERSION, "0.9.24")
+        self.assertEqual(APP_VERSION, "0.9.27")
 
 
 if __name__ == "__main__":
