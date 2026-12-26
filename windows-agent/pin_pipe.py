@@ -267,6 +267,8 @@ def _load_win32():
     kernel32.WriteFile.argtypes = [
         wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
         ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     kernel32.PeekNamedPipe.restype = wintypes.BOOL
     kernel32.PeekNamedPipe.argtypes = [
         wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
@@ -397,7 +399,7 @@ class PinPipeServer:
         kernel32, advapi32, _ = loaded
         if kernel32 is None:
             return
-        PIPE_ACCESS_DUPLEX = 0x00000003 | 0x00080000  # FIRST_PIPE_INSTANCE
+        PIPE_ACCESS_DUPLEX = 0x00000003  # v0.9.24: no FIRST_PIPE_INSTANCE
         PIPE_TYPE_MESSAGE = 0x00000004
         PIPE_READMODE_MESSAGE = 0x00000002
         PIPE_WAIT = 0x00000000
@@ -411,7 +413,7 @@ class PinPipeServer:
                 handle = kernel32.CreateNamedPipeW(
                     self.pipe_name, PIPE_ACCESS_DUPLEX,
                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                    1, 4096, 4096, 0, sa_ptr)
+                    4, 4096, 4096, 0, sa_ptr)  # nMaxInstances=4
             except Exception:
                 time.sleep(0.5)
                 continue
@@ -512,6 +514,10 @@ class PinPipeServer:
             written = wintypes.DWORD(0)
             kernel32.WriteFile(handle, reply, len(reply),
                                ctypes.byref(written), None)
+            try:
+                kernel32.FlushFileBuffers(handle)
+            except Exception:
+                pass
         except Exception:
             pass
 
