@@ -224,6 +224,7 @@ class Agent:
         # Started in run(); a start failure only disables pipe unlock —
         # Win+L + re-lock still enforce the lock.
         self._state_lock = threading.RLock()
+        self._started_at = time.monotonic()
         self._pin_pipe = PinPipeServer()
         # Safe Mode detection (GetSystemMetrics SM_CLEANBOOT), read once at
         # startup. In Safe Mode the first-heartbeat lease grace is removed
@@ -829,6 +830,12 @@ class Agent:
                 # Snapshot under lock; network outside lock so tick
                 # is never starved by heartbeat timeout.
                 diag = self.api.diagnostics()
+                try:
+                    import json as _j, os as _o
+                    _p=_o.path.join(_o.environ.get("ProgramData",r"C:\ProgramData"),"AttentionTimeOS","ov_diag.json")
+                    for _k,_v in _j.load(open(_p)).items():
+                        if _k.startswith(("ov_","file_")): setattr(self,"_"+_k,_v)
+                except Exception: pass
                 diag.update({
                     "is_charlie": self.is_charlie(),
                     "charlie_username_setting": self.charlie,
@@ -843,7 +850,7 @@ class Agent:
                     "lease_remaining_seconds": self.state.lease_remaining_seconds,
                     "pipe_display_on": bool(getattr(self, "_pipe_display_on", True)),
                     "pipe_display_age_ms": int((time.monotonic() - getattr(self, "_pipe_display_at", 0)) * 1000),
-                    "counting": bool(getattr(self, "_last_counting", False)),
+                    "counting": bool(getattr(self, "_last_counting", False)), "file_display_on": bool(self.api.display_on()), "ov_diag_ts": getattr(self,"_ov_diag_ts",0), "ov_last_ev": getattr(self,"_ov_last_ev",""), "ov_fg_is_cover": int(getattr(self,"_ov_fg_is_cover",0)), "ov_es_ret": getattr(self,"_ov_es_ret",0), "ov_ddc_off_ok": getattr(self,"_ov_ddc_off_ok",0), "ov_ddc_on_ok": getattr(self,"_ov_ddc_on_ok",0), "ov_bri_saved": getattr(self,"_ov_bri_saved",0), "ov_bri_restore_rc": getattr(self,"_ov_bri_restore_rc",0), "ov_monitor_rects": getattr(self,"_ov_monitor_rects",""), "file_writer_pid": getattr(self,"_file_writer_pid",0), "file_writer_sid": getattr(self,"_file_writer_sid",0), "file_console_sid": getattr(self,"_file_console_sid",0), "file_manual_off": bool(getattr(self,"_file_manual_off",False)), "ov_cover_shown": bool(getattr(self,"_ov_cover_shown",False)), "service_uptime_s": int(time.monotonic()-getattr(self,"_started_at",time.monotonic())), "pipe_display_ever_ok": getattr(self,"_pipe_display_at",None) is not None, **(self._pin_pipe.diag_snapshot() if hasattr(self,"_pin_pipe") else {}),
                 })
                 sent_used = self._used_since_sync
                 sent_lease_id = self.state.lease_id
@@ -1085,11 +1092,11 @@ def main() -> int:
             def _on_screen_off():
                 # Black-cover 熄屏听 (v0.3.3, see overlay_host).
                 if _watcher is not None:
-                    _watcher.set_manual_off(True)
+                    _watcher.set_manual_off(True,reason='agent')
                 ov = _overlay_holder.get("overlay")
                 if ov is not None:
                     ov.show_black_cover(
-                        lambda: _watcher.set_manual_off(False)
+                        lambda: _watcher.set_manual_off(False,reason='agent')
                         if _watcher is not None else None)
 
             def _on_parent():

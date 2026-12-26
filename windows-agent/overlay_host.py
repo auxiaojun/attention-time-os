@@ -127,7 +127,7 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
     if getattr(overlay, "_resume_dismiss", False):
         overlay._resume_dismiss = False
         if getattr(overlay, "cover_shown", False):
-            overlay.dismiss_black_cover()
+            overlay.dismiss_black_cover(reason='host')
     try:
         marker = load_lock_marker(lock_path)
     except Exception:
@@ -135,7 +135,7 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
     try:
         if lock_is_active(marker, now_mono_ms):
             if getattr(overlay, "cover_shown", False):
-                overlay.dismiss_black_cover()
+                overlay.dismiss_black_cover(reason='host')
             # Hotplug: monitor layout changed while locked -> rebuild
             # lock covers so a newly plugged screen is not uncovered.
             try:
@@ -247,10 +247,10 @@ def main() -> int:
         # screens black and report "off" manually instead. Any
         # input dismisses the cover and metering resumes.
         if watcher is not None:
-            watcher.set_manual_off(True)
+            watcher.set_manual_off(True,reason='host')
         if overlay is not None:
             overlay.show_black_cover(
-                lambda: watcher.set_manual_off(False)
+                lambda: watcher.set_manual_off(False,reason='host')
                 if watcher is not None else None)
 
     def on_parent():

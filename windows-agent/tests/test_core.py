@@ -279,6 +279,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         # consumed); the agent used to adopt consumed but never remaining,
         # so a locked laptop stayed locked after a remote add-time.
         agent = self._make_agent(client=None)
+        agent.state.base_seconds = 5400
         agent.state.consumed_seconds = 5400  # pool fully spent, remaining 0
         agent.locked = True
         self.assertEqual(agent.state.remaining, 0)
@@ -300,6 +301,7 @@ class TestAgentUsernameChange(unittest.TestCase):
         # Same path in reverse: panel subtracts 10 min, local remaining
         # must fall at once instead of overstaying until tomorrow.
         agent = self._make_agent(client=None)
+        agent.state.base_seconds = 5400
         agent.state.consumed_seconds = 1000  # remaining 4400 locally
         self.assertEqual(agent.state.remaining, 4400)
 
@@ -316,6 +318,7 @@ class TestAgentUsernameChange(unittest.TestCase):
     def test_sync_without_remaining_seconds_keeps_local_adjustments(self):
         # Old Worker without the field: keep last-known, do not reset to 0.
         agent = self._make_agent(client=None)
+        agent.state.base_seconds = 5400
         agent.state.consumed_seconds = 1000
         agent.state.adjustments_seconds = 600
         self.assertEqual(agent.state.remaining, 5000)
@@ -1129,10 +1132,10 @@ class TestAgentDisplay(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     """APP_VERSION (version.py) is the single source of truth: every
     build must be identifiable on the running app (overlay, installer,
-    panel). This batch is 0.9.17."""
+    panel). This batch is 0.9.20."""
 
     def test_version_is_0_2_3_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.9.17")
+        self.assertEqual(APP_VERSION, "0.9.20")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1164,12 +1167,12 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.9.17")
+        self.assertEqual(captured.get("agent_version"), "0.9.20")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)
 
     def test_heartbeat_carries_gate_diagnostics(self):
-        # v0.9.17: sync() must attach what the metering gates see, so a
+        # v0.9.20: sync() must attach what the metering gates see, so a
         # frozen countdown is diagnosable from the server.
         import tempfile
         from agent import Agent

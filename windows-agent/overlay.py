@@ -22,6 +22,18 @@ import tkinter as tk
 from tkinter import ttk
 
 from core import format_remaining
+from diag_log import log_event
+def _write_ov_diag(**kw):
+    try:
+        import json as _j, os as _o
+        d=_o.path.join(_o.environ.get("ProgramData",r"C:\ProgramData"),"AttentionTimeOS")
+        _o.makedirs(d,exist_ok=True)
+        p=_o.path.join(d,"ov_diag.json")
+        cur={}
+        try: cur=_j.load(open(p))
+        except Exception: pass
+        cur.update(kw); cur['ov_diag_ts']=__import__('time').time(); open(p,"w").write(_j.dumps(cur))
+    except Exception: pass
 from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
@@ -178,7 +190,7 @@ class DisplayPowerWatcher:
             ES_SYSTEM_REQUIRED = 0x00000001
             ES_DISPLAY_REQUIRED = 0x00000002
             flags = ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if hold else 0)
-            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+            _r=ctypes.windll.kernel32.SetThreadExecutionState(flags); log_event('overlay','es_state',hold=hold,ret=_r); _write_ov_diag(ov_es_ret=int(_r))
         except Exception:
             pass
 
@@ -201,7 +213,7 @@ class DisplayPowerWatcher:
                     time.monotonic() - held_since > self.HOLD_MAX_SECONDS:
                 self._hold_requested.clear()
                 if self._manual_off:
-                    self.set_manual_off(False)
+                    self.set_manual_off(False,reason='overlay')
                     cb = getattr(self, "on_display_resume", None)
                     if cb:
                         cb()
@@ -214,6 +226,15 @@ class DisplayPowerWatcher:
         if holding:
             self._set_execution_state(False)
 
+    def _session_id(self):
+        try:
+            import ctypes; v=ctypes.c_ulong(0)
+            ctypes.windll.kernel32.ProcessIdToSessionId(ctypes.windll.kernel32.GetCurrentProcessId(),ctypes.byref(v)); return int(v.value)
+        except Exception: return 0
+    def _console_session_id(self):
+        try:
+            import ctypes; v=int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()); return -1 if v==0xFFFFFFFF else v
+        except Exception: return 0
     def _is_foreground_session(self) -> bool:
         """True if this overlay's session is the one on the physical
         console. With MultipleInstances=Parallel (v0.3.1) an overlay
@@ -259,8 +280,10 @@ class DisplayPowerWatcher:
 
     def _write_report(self) -> None:
         if not self._is_foreground_session():
+            log_event('overlay','write_report_skip_background',on=self._on,manual_off=self._manual_off)
             return
         try:
+            log_event('overlay','write_report',on=self._on,manual_off=self._manual_off,writer_pid=__import__('os').getpid()); _write_ov_diag(file_writer_pid=__import__('os').getpid(),file_writer_sid=self._session_id(),file_console_sid=self._console_session_id())
             write_display_state(self.report_path, self._on,
                                 monotonic_ms(), idle_ms=self._idle_ms())
         except Exception:
@@ -294,11 +317,14 @@ class DisplayPowerWatcher:
                 creationflags=0x08000000)  # CREATE_NO_WINDOW
             if set_to is None and r.returncode == 0:
                 return int(r.stdout.strip())
+            if set_to is not None:
+                return r.returncode
         except Exception:
             pass
         return None
 
     def _power_save(self, save: bool) -> None:
+        log_event('overlay','power_save',save=save,saved_brightness=self._saved_brightness); _write_ov_diag(ov_monitor_rects=str(list_monitor_rects()))
         """External monitor DDC off/on + panel brightness 0/restore.
         Runs on a thread: PowerShell WMI calls take ~1 s and must
         not block the Tk loop or the dismiss path."""
@@ -313,23 +339,25 @@ class DisplayPowerWatcher:
                     current = self._panel_brightness()
                     if gen != self._power_gen:
                         return
+                    _write_ov_diag(ov_bri_saved=(-1 if current is None else int(current)))
                     if current is not None and current > 0:
                         self._saved_brightness = current
                         self._panel_brightness(0)
                     if gen != self._power_gen:
                         return
-                    set_monitors_power_ddc(False)
+                    _ok=set_monitors_power_ddc(False); log_event('overlay','ddc_off',ok=_ok); _write_ov_diag(ov_ddc_off_ok=int(_ok or 0))
                 else:
-                    set_monitors_power_ddc(True)
+                    _ok=set_monitors_power_ddc(True); log_event('overlay','ddc_on',ok=_ok); _write_ov_diag(ov_ddc_on_ok=int(_ok or 0))
                     if gen != self._power_gen:
                         return
                     if self._saved_brightness is not None:
-                        self._panel_brightness(self._saved_brightness)
+                        _rc=self._panel_brightness(self._saved_brightness); _write_ov_diag(ov_bri_restore_rc=(-1 if _rc is None else int(_rc)))
                         self._saved_brightness = None
         threading.Thread(target=work, daemon=True,
                          name="power-save").start()
 
-    def set_manual_off(self, off: bool) -> None:
+    def set_manual_off(self, off: bool, reason='unknown') -> None:
+        log_event('overlay','set_manual_off',off=off,reason=reason,manual_off=self._manual_off,on=self._on); _write_ov_diag(ov_last_ev=f'set_manual_off:{off}:{reason}',file_manual_off=off)
         """Black-cover 熄屏听 on/off: report display off/on manually
         (see _manual_off note) and hold/release the awake-hold."""
         if off:
@@ -352,12 +380,14 @@ class DisplayPowerWatcher:
         via parse_console_display_state). Writes only real changes."""
         if self._manual_off:
             on = parse_console_display_state(guid_bytes, data)
+            log_event('overlay','power_setting_manual',on=on)
             if on:
                 cb = getattr(self, "on_display_resume", None)
                 if cb:
                     cb()
             return
         on = parse_console_display_state(guid_bytes, data)
+        log_event('overlay','power_setting',on=on)
         if on is None:
             return
         was_on = self._on
@@ -446,18 +476,18 @@ class DisplayPowerWatcher:
             wc = WNDCLASSW(0, self._wndproc, 0, 0, hinstance, None, None,
                            None, None, "AttentionTimeOSPowerWatcher")
             if not user32.RegisterClassW(ctypes.byref(wc)):
-                return
+                log_event('overlay','watcher_register_class_fail'); return
             hwnd = user32.CreateWindowExW(
                 0, "AttentionTimeOSPowerWatcher", None, 0,
                 0, 0, 0, 0, wintypes.HWND(-3), None, hinstance, None)
             if not hwnd:
-                return
+                log_event('overlay','watcher_create_window_fail'); return
             self._hwnd = hwnd
             guid_buf = ctypes.create_string_buffer(
                 CONSOLE_DISPLAY_STATE_GUID_BYTES, 16)
             if not user32.RegisterPowerSettingNotification(
                     hwnd, guid_buf, DEVICE_NOTIFY_WINDOW_HANDLE):
-                return
+                log_event('overlay','watcher_register_power_fail'); return
             msg = wintypes.MSG()
             while not self._stop.is_set():
                 # Peek (non-blocking) so the thread can stop promptly.
@@ -663,7 +693,7 @@ class CountdownOverlay:
             return
         self._black_covers = []
         self._cover_dismiss = on_dismiss
-        self._cover_shown_at = time.monotonic()
+        self._cover_shown_at = time.monotonic(); _write_ov_diag(ov_cover_shown=True)
         self._cover_mouse_at = None
         rects = list_monitor_rects() or [
             (0, 0, self.root.winfo_screenwidth(),
@@ -675,8 +705,8 @@ class CountdownOverlay:
             cover.protocol("WM_DELETE_WINDOW", lambda: None)
             cover.configure(bg="black", cursor="none")
             cover.geometry(f"{mw}x{mh}{x:+d}{y:+d}")
-            cover.bind("<Key>", lambda e: self.dismiss_black_cover())
-            cover.bind("<Button>", lambda e: self.dismiss_black_cover())
+            cover.bind("<Key>", lambda e: self.dismiss_black_cover(reason="key"))
+            cover.bind("<Button>", lambda e: self.dismiss_black_cover(reason="click"))
             cover.bind("<Motion>", self._cover_motion)
             self._black_covers.append(cover)
         try:
@@ -695,12 +725,22 @@ class CountdownOverlay:
             return
         if abs(pos[0] - self._cover_mouse_at[0]) + \
                 abs(pos[1] - self._cover_mouse_at[1]) > 8:
-            self.dismiss_black_cover()
+            self.dismiss_black_cover(reason='motion')
 
-    def dismiss_black_cover(self) -> None:
+
+    def _fg_is_cover(self):
+        try:
+            import ctypes
+            fg = ctypes.windll.user32.GetForegroundWindow()
+            covers = getattr(self, "_black_covers", []) or []
+            return fg in [c.winfo_id() for c in covers]
+        except Exception:
+            return None
+    def dismiss_black_cover(self, reason='unknown') -> None:
+        log_event('overlay','dismiss_cover',reason=reason,shown=self.cover_shown,fg_is_cover=self._fg_is_cover()); _fg=self._fg_is_cover(); _write_ov_diag(ov_fg_is_cover=(-1 if _fg is None else int(bool(_fg))),ov_last_ev=f'dismiss:{reason}',ov_cover_shown=False)
         covers = getattr(self, "_black_covers", None)
         if not covers:
-            return
+            log_event('overlay','dismiss_no_cover',reason=reason); return
         self._black_covers = []
         for cover in covers:
             try:

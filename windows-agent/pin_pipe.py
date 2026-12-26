@@ -338,6 +338,11 @@ class PinPipeServer:
         self._thread.start()
         return True
 
+    def diag_snapshot(self):
+        return {"pipe_accept_count": getattr(self,"_accept_count",0),
+                "pipe_reject_count": getattr(self,"_reject_count",0),
+                "pipe_worker_timeouts": getattr(self,"_worker_timeouts",0),
+                "pipe_last_stage": getattr(self,"_last_stage",""), "pipe_last_err": getattr(self,"_last_err",0), "pipe_last_client_img": getattr(self,"_last_client_img",""), "pipe_last_reject_reason": getattr(self,"_last_reject_reason","")}
     def stop(self) -> None:
         self._stop.set()
         # Unblock a pending ConnectNamedPipe by connecting once ourselves.
@@ -411,6 +416,7 @@ class PinPipeServer:
                 if not connected:
                     if kernel32.GetLastError() != ERROR_PIPE_CONNECTED:
                         continue
+                self._accept_count = getattr(self,'_accept_count',0)+1; self._last_stage='accept'
                 self._handle_connection(kernel32, handle)
             except Exception:
                 pass
@@ -452,6 +458,8 @@ class PinPipeServer:
                 if _req and _req.get("action") == "display_report" \
                         and not _client_is_overlay(kernel32, handle):
                     disp_fn = None
+                    self._reject_count = getattr(self,"_reject_count",0)+1
+                    self._last_stage = "reject_client"; self._last_reject_reason="client_not_overlay"; self._last_err=int(kernel32.GetLastError()); self._last_client_img=_client_image(kernel32,handle)
                 result["reply"] = handle_pin_request(
                     raw, self._verify_fn, self._lockout_status_fn,
                     getattr(self, "_rest_unlock_fn", None), disp_fn)
@@ -461,6 +469,8 @@ class PinPipeServer:
         worker = threading.Thread(target=_work, daemon=True)
         worker.start()
         worker.join(timeout=CONNECTION_TIMEOUT_S)
+        if worker.is_alive():
+            self._worker_timeouts = getattr(self,'_worker_timeouts',0)+1; self._last_stage='worker_timeout'
         reply = result.get("reply")
         if reply is None:
             return  # silent / timed-out client: connection is dropped
@@ -609,11 +619,29 @@ def report_display_via_pipe(display_on: bool, lock_ui_up: bool = False,
                            "lock_ui_up": bool(lock_ui_up)}) + "\n").encode()
         raw = _pipe_roundtrip(req, pipe_name, timeout_s)
         if not raw:
+            try:
+                from diag_log import log_event; log_event('overlay','pipe_client_fail')
+            except Exception: pass
             return False
         return json.loads(raw.decode()).get("result") == "granted"
     except Exception:
         return False
 
+
+def _client_image(kernel32, handle) -> str:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pid=wintypes.DWORD(0)
+        if not kernel32.GetNamedPipeClientProcessId(handle,ctypes.byref(pid)): return ""
+        proc=kernel32.OpenProcess(0x1000,False,pid.value)
+        if not proc: return ""
+        try:
+            buf=ctypes.create_unicode_buffer(1024); size=wintypes.DWORD(1024)
+            if not kernel32.QueryFullProcessImageNameW(proc,0,buf,ctypes.byref(size)): return ""
+            return buf.value
+        finally: kernel32.CloseHandle(proc)
+    except Exception: return ""
 
 def _client_is_overlay(kernel32, handle) -> bool:
     """True only if pipe client process image is the overlay exe."""
