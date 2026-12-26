@@ -341,7 +341,6 @@ def main() -> int:
     overlay.root.after(200, wake_poll)
     overlay.root.after(1000, poll)
     overlay.run()
-    overlay.run()
     return 0
 
 

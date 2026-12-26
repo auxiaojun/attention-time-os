@@ -62,7 +62,8 @@ def _power_restore_path() -> str:
 
 
 def _save_power_restore(brightness: int | None, ddc_off: bool,
-                        ddc_luminance: dict[str, int] | None = None) -> None:
+                        ddc_luminance: dict[str, int] | None = None,
+                        ddc_mode: str = "luminance") -> None:
     try:
         d = _program_data_dir()
         os.makedirs(d, exist_ok=True)
@@ -73,6 +74,7 @@ def _save_power_restore(brightness: int | None, ddc_off: bool,
                 "brightness": brightness,
                 "ddc_off": bool(ddc_off),
                 "ddc_luminance": ddc_luminance or {},
+                "ddc_mode": ddc_mode,
                 "ts": time.time(),
             }, f)
         os.replace(tmp, path)
@@ -91,7 +93,16 @@ def _load_power_restore() -> dict | None:
     try:
         with open(_power_restore_path(), "r", encoding="utf-8") as f:
             data = _json.load(f)
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        # v0.9.23: a restore file older than 24h is stale (e.g. left by
+        # a long-dead overlay) — applying it could yank the current
+        # brightness/DDC to long-forgotten values. Expire + clean up.
+        ts = float(data.get("ts", 0))
+        if ts > 0 and time.time() - ts > 86400:
+            _clear_power_restore()
+            return None
+        return data
     except Exception:
         return None
 from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
@@ -171,6 +182,7 @@ class DisplayPowerWatcher:
         self._power_gen = 0
         self._power_lock = threading.Lock()
         self._saved_ddc_luminance: dict[str, int] = {}
+        self._ddc_off_succeeded = False
         self.on_display_resume = None
         self.on_hold_timeout = None
 
@@ -383,8 +395,14 @@ class DisplayPowerWatcher:
         while not self._stop.wait(self.REFRESH_SECONDS):
             self._write_report()
 
-    # Set True only if live diag proves Dell drops DDC channel on 0xD6=4.
-    DDC_USE_LUMINANCE = False
+    # Default "luminance" (VCP 0x10) avoids Dell S2725DC USB-C err=31
+    # on 0xD6=4 (v0.9.22 real-machine diag proved the DDC channel
+    # dies in DPMS standby). Override via env AT_DDC_MODE
+    # ("luminance" | "luminance_contrast" | "none" | "power") without
+    # rebuilding the exe; unknown values fall back to "luminance" in
+    # winapi.set_monitors_power_ddc_detail (never to "power").
+    DDC_MODE = os.environ.get("AT_DDC_MODE", "luminance").strip().lower() or "luminance"
+    DDC_USE_LUMINANCE = DDC_MODE in ("luminance", "luminance_contrast")
     def _panel_brightness_detail(self, set_to: int | None = None) -> tuple[int | None, str]:
         """Get (set_to=None) -> (brightness, err) or set -> (rc, err)."""
         if os.name != "nt":
@@ -426,21 +444,30 @@ class DisplayPowerWatcher:
         data = _load_power_restore()
         if not data:
             return
+        mode = str(data.get("ddc_mode") or self.DDC_MODE)
         def _work():
             with self._power_lock:
+                bri_ok = True
                 bri = data.get("brightness")
                 if isinstance(bri, int) and bri > 0:
                     rc, err = self._panel_brightness_detail(bri)
+                    bri_ok = (rc == 0)
                     _write_ov_diag(ov_bri_restore_rc=(-1 if rc is None else rc),
                                    ov_bri_restore_err=f"heal:{err}"[:160])
-                if data.get("ddc_off"):
+                ddc_ok = True
+                if data.get("ddc_off") and mode != "none":
                     done, detail, _ = set_monitors_power_ddc_detail(
                         True,
-                        use_luminance=self.DDC_USE_LUMINANCE,
+                        ddc_mode=mode,
                         saved_luminance=data.get("ddc_luminance") or {})
+                    ddc_ok = (done > 0)
                     _write_ov_diag(ov_ddc_on_ok=int(done),
                                    ov_ddc_on_detail=f"heal:{detail}"[:180])
-                _clear_power_restore()
+                if bri_ok or ddc_ok:
+                    # Clear after heal attempt so a permanently detached
+                    # monitor cannot trigger an endless startup loop;
+                    # keep the file only when BOTH restores failed.
+                    _clear_power_restore()
         threading.Thread(target=_work, daemon=True, name="power-heal").start()
 
     def _power_save(self, save: bool) -> None:
@@ -466,7 +493,8 @@ class DisplayPowerWatcher:
                     )
                     if current is not None and current > 0:
                         self._saved_brightness = current
-                        _save_power_restore(current, False, self._saved_ddc_luminance)
+                        _save_power_restore(current, False, self._saved_ddc_luminance,
+                                            ddc_mode=self.DDC_MODE)
                         rc, err = self._panel_brightness_detail(0)
                         if rc != 0:
                             log_event("overlay", "bri_off_fail", rc=rc, err=err)
@@ -474,12 +502,15 @@ class DisplayPowerWatcher:
                         return
                     done, detail, new_lum = set_monitors_power_ddc_detail(
                         False,
-                        use_luminance=self.DDC_USE_LUMINANCE,
+                        ddc_mode=self.DDC_MODE,
                         saved_luminance=self._saved_ddc_luminance)
                     self._saved_ddc_luminance = new_lum
+                    self._ddc_off_succeeded = (done > 0)
                     if done > 0 or (self._saved_brightness is not None):
                         _save_power_restore(
-                            self._saved_brightness, done > 0, self._saved_ddc_luminance)
+                            self._saved_brightness, done > 0,
+                            self._saved_ddc_luminance,
+                            ddc_mode=self.DDC_MODE)
                     log_event("overlay", "ddc_off", ok=done, detail=detail)
                     _write_ov_diag(ov_ddc_off_ok=int(done), ov_ddc_off_detail=detail)
                 else:
@@ -504,25 +535,37 @@ class DisplayPowerWatcher:
                             ov_bri_restore_err=last_err,
                         )
                         log_event("overlay", "bri_restore", ok=bri_ok, rc=last_rc, err=last_err)
-                    # 2. Restore external monitor DDC with retries.
+                    # 2. Restore external monitor DDC with retries
+                    # (skipped when mode == "none", or when the DDC-off
+                    # never succeeded and nothing was saved to restore).
                     if gen != self._power_gen:
                         return
+                    need_ddc = (self.DDC_MODE != "none" and (
+                        getattr(self, "_ddc_off_succeeded", False)
+                        or bool(self._saved_ddc_luminance)))
                     ddc_ok = 0
-                    ddc_detail = ""
-                    for delay in (0.0, 0.6, 1.8):
-                        if delay > 0:
-                            time.sleep(delay)
-                        if gen != self._power_gen:
-                            return
-                        ddc_ok, ddc_detail, _ = set_monitors_power_ddc_detail(
-                            True,
-                            use_luminance=self.DDC_USE_LUMINANCE,
-                            saved_luminance=self._saved_ddc_luminance)
-                        if ddc_ok > 0:
-                            break
+                    ddc_detail = "skipped"
+                    if need_ddc:
+                        for delay in (0.0, 0.5, 1.5):
+                            if delay > 0:
+                                time.sleep(delay)
+                            if gen != self._power_gen:
+                                return
+                            ddc_ok, ddc_detail, _ = set_monitors_power_ddc_detail(
+                                True,
+                                ddc_mode=self.DDC_MODE,
+                                saved_luminance=self._saved_ddc_luminance)
+                            if ddc_ok > 0:
+                                self._ddc_off_succeeded = False
+                                break
                     log_event("overlay", "ddc_on", ok=ddc_ok, detail=ddc_detail)
                     _write_ov_diag(ov_ddc_on_ok=int(ddc_ok), ov_ddc_on_detail=ddc_detail)
-                    if bri_ok:
+                    # v0.9.23: only clear the persisted restore file when
+                    # brightness is back AND DDC is back (or was never
+                    # needed) — clearing on bri_ok alone deleted the
+                    # only record that the external monitor was still
+                    # darkened when DDC restore failed.
+                    if bri_ok and (not need_ddc or ddc_ok > 0):
                         _clear_power_restore()
 
         threading.Thread(target=work, daemon=True, name="power-save").start()
