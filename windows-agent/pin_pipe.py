@@ -637,7 +637,13 @@ def _client_is_overlay(kernel32, handle) -> bool:
             expected = _os.path.join(
                 _os.path.dirname(_os.path.abspath(_sys.executable)),
                 "AttentionTimeOverlay.exe")
-            return buf.value.lower() == expected.lower()
+            if buf.value.lower() != expected.lower():
+                return False
+            # Client session must be active console session
+            sess = wintypes.DWORD(0)
+            if not kernel32.ProcessIdToSessionId(pid.value, ctypes.byref(sess)):
+                return False
+            return sess.value == kernel32.WTSGetActiveConsoleSessionId()
         finally:
             kernel32.CloseHandle(proc)
     except Exception:

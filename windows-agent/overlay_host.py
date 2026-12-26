@@ -124,6 +124,10 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             overlay.set_unknown()
     except Exception:
         pass
+    if getattr(overlay, "_resume_dismiss", False):
+        overlay._resume_dismiss = False
+        if getattr(overlay, "cover_shown", False):
+            overlay.dismiss_black_cover()
     try:
         marker = load_lock_marker(lock_path)
     except Exception:
@@ -254,6 +258,8 @@ def main() -> int:
             overlay.show_parent_pin(pin_attempt_via_pipe)
 
     overlay = CountdownOverlay(on_screen_off, on_parent)
+    if watcher is not None:
+        watcher.on_display_resume = lambda: setattr(overlay, '_resume_dismiss', True)
 
     def poll():
         poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,

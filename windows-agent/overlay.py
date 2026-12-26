@@ -176,7 +176,8 @@ class DisplayPowerWatcher:
             import ctypes
             ES_CONTINUOUS = 0x80000000
             ES_SYSTEM_REQUIRED = 0x00000001
-            flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if hold else 0)
+            ES_DISPLAY_REQUIRED = 0x00000002
+            flags = ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if hold else 0)
             ctypes.windll.kernel32.SetThreadExecutionState(flags)
         except Exception:
             pass
@@ -199,6 +200,11 @@ class DisplayPowerWatcher:
             if held_since is not None and \
                     time.monotonic() - held_since > self.HOLD_MAX_SECONDS:
                 self._hold_requested.clear()
+                if self._manual_off:
+                    self.set_manual_off(False)
+                    cb = getattr(self, "on_display_resume", None)
+                    if cb:
+                        cb()
                 continue
             if not holding:
                 self._set_execution_state(True)
@@ -345,7 +351,12 @@ class DisplayPowerWatcher:
         """Handle one POWERBROADCAST_SETTING payload (also unit-testable
         via parse_console_display_state). Writes only real changes."""
         if self._manual_off:
-            return  # black cover up: report stays "off" until dismiss
+            on = parse_console_display_state(guid_bytes, data)
+            if on:
+                cb = getattr(self, "on_display_resume", None)
+                if cb:
+                    cb()
+            return
         on = parse_console_display_state(guid_bytes, data)
         if on is None:
             return

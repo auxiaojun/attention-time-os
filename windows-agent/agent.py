@@ -555,6 +555,8 @@ class Agent:
         paused = self.state.paused
         counting = should_count(display_on, charlie, self.parent_mode,
                                 self.locked, paused=paused)
+        self._last_counting = counting
+        self._last_display_on = display_on
         if counting:
             self.state.consumed_seconds += 1
             self.state.lease_remaining_seconds = max(0, self.state.lease_remaining_seconds - 1)
@@ -839,6 +841,9 @@ class Agent:
                     "rest_remaining_seconds": self._rest_remaining_seconds(),
                     "streak_seconds": self.state.streak_seconds,
                     "lease_remaining_seconds": self.state.lease_remaining_seconds,
+                    "pipe_display_on": bool(getattr(self, "_pipe_display_on", True)),
+                    "pipe_display_age_ms": int((time.monotonic() - getattr(self, "_pipe_display_at", 0)) * 1000),
+                    "counting": bool(getattr(self, "_last_counting", False)),
                 })
                 sent_used = self._used_since_sync
                 sent_lease_id = self.state.lease_id
