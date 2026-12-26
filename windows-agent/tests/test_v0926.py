@@ -95,7 +95,7 @@ class TestSyncWithRetry(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.27")
+        self.assertEqual(APP_VERSION, "0.9.28")
 
 
 if __name__ == "__main__":

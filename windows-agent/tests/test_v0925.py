@@ -182,10 +182,10 @@ class TestLockScreenRestUnlock(unittest.TestCase):
 
 class TestReminderAndVersion(unittest.TestCase):
     def test_one_minute_reminder(self):
-        self.assertEqual(REST_REMINDER_MINUTES, ())  # TEMP v0.9.27 paused
+        self.assertEqual(REST_REMINDER_MINUTES, (20, 10, 1))
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.27")
+        self.assertEqual(APP_VERSION, "0.9.28")
 
 
 if __name__ == "__main__":

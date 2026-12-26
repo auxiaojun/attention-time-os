@@ -32,7 +32,7 @@ from service_status import (STATUS_KEYS, default_lock_path,
 
 def _status_kwargs(**over):
     kw = {"remaining_seconds": 1800, "paused": False, "locked": False,
-          "date": "2026-12-06", "agent_version": "0.9.27",
+          "date": "2026-12-06", "agent_version": "0.9.28",
           "now_mono_ms": 100_000}
     kw.update(over)
     return kw
@@ -50,7 +50,7 @@ class TestServiceStatusFile(unittest.TestCase):
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertEqual(st["date"], "2026-12-06")
-        self.assertEqual(st["agent_version"], "0.9.27")
+        self.assertEqual(st["agent_version"], "0.9.28")
         self.assertEqual(st["monotonic_ms"], 100_000)
 
     def test_no_sensitive_keys_ever_written(self):
@@ -296,7 +296,7 @@ class TestAgentWritesStatusAndLock(unittest.TestCase):
         self.assertIsNotNone(st)
         self.assertEqual(st["remaining_seconds"], agent.state.remaining)
         self.assertEqual(st["date"], agent.state.date)
-        self.assertEqual(st["agent_version"], "0.9.27")
+        self.assertEqual(st["agent_version"], "0.9.28")
         self.assertIs(st["paused"], False)
         self.assertIs(st["locked"], False)
         self.assertTrue(status_is_fresh(st, agent.api.monotonic_ms()))
@@ -727,8 +727,8 @@ class TestPinUnlockSuppressesPanelLock(unittest.TestCase):
 
 
 class TestForcedRest(unittest.TestCase):
-    """User spec 2026-12-23: 90 min continuous -> 10 min forced rest,
-    reminders at 30/20/10/1 min before, unlock button after rest."""
+    """User spec 2026-12-26: 90 min continuous -> 15 min forced rest,
+    reminders at 20/10/1 min before, unlock button after rest."""
 
     def _make_agent(self, tmp):
         agent = TestAgentRelockGate()._make_agent(tmp)
@@ -736,29 +736,30 @@ class TestForcedRest(unittest.TestCase):
         agent.state.base_seconds = 10 * 3600
         return agent
 
-    def test_rest_locks_at_90min_and_unlocks_after_10(self):
+    def test_rest_locks_at_90min_and_unlocks_after_15(self):
         tmp = tempfile.mkdtemp()
         agent = self._make_agent(tmp)
-        agent.state.streak_seconds = 1 * 60 - 1  # TEMP v0.9.27
+        agent.state.streak_seconds = 90 * 60 - 1
         agent.tick()
         self.assertTrue(agent._resting())
         self.assertTrue(agent.locked)
         granted, left = agent.try_rest_unlock()
         self.assertFalse(granted)
         self.assertGreater(left, 0)
-        agent.api.advance(2 * 60 * 1000)  # TEMP v0.9.27
+        agent.api.advance(15 * 60 * 1000)
         granted, left = agent.try_rest_unlock()
         self.assertTrue(granted)
         self.assertFalse(agent.locked)
         self.assertEqual(agent.state.streak_seconds, 0)
 
-    def test_reminders_paused_temp(self):  # TEMP v0.9.27 reminders paused
+    def test_reminders_at_20_10_1(self):
         tmp = tempfile.mkdtemp()
         agent = self._make_agent(tmp)
-        agent.state.streak_seconds = 30
-        agent.tick()
-        self.assertEqual(getattr(agent, '_rest_reminder_minutes', 0), 0)
-        self.assertEqual(agent.state.rest_reminders_fired, ())
+        for mins in (20, 10, 1):
+            agent.state.streak_seconds = 90 * 60 - mins * 60 - 1
+            agent.tick()
+            self.assertEqual(agent._rest_reminder_minutes, mins)
+        self.assertEqual(agent.state.rest_reminders_fired, (1, 10, 20))
 
     def test_break_resets_streak(self):
         import time as _time

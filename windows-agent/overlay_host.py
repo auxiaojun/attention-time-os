@@ -120,7 +120,7 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
             overlay.set_remaining(status["remaining_seconds"],
                                   status["paused"],
                                   status.get("parent_mode", False))
-            # Forced-rest reminder (30/20/10/1 min): status carries the
+            # Forced-rest reminder (20/10/1 min): status carries the
             # minutes for 30 s; toast once per new value.
             reminder = status.get("rest_reminder_minutes", 0)
             if reminder and reminder != getattr(

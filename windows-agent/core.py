@@ -435,7 +435,7 @@ class DayState:
     suppressed_locked_at: int = 0
     # Forced rest (2026-12-23 user spec): after 90 min continuous
     # counted screen time, lock 10 min; unlock button enables when
-    # the rest ends. Reminders at 30/20/10/1 min before the rest.
+    # the rest ends. Reminders at 20/10/1 min before the rest.
     streak_seconds: int = 0
     rest_until_mono_ms: int = 0
     rest_reminders_fired: tuple[int, ...] = ()
@@ -481,12 +481,11 @@ class DayState:
         return min(self.remaining, self.lease_remaining_seconds)
 
 
-# TEMPORARY TEST BUILD v0.9.27 (2026-12-26): rest after 1 min, rest 2 min,
-# reminders paused, for real-machine verification. RESTORE after test:
-# REST_AFTER_SECONDS=90*60, REST_SECONDS=10*60, REST_REMINDER_MINUTES=(30,20,10,1)
-REST_AFTER_SECONDS = 1 * 60
-REST_SECONDS = 2 * 60
-REST_REMINDER_MINUTES = ()
+# Forced rest (user spec, restored 2026-12-26 after temp test v0.9.27):
+# 90 min continuous -> 15 min rest, reminders 20/10/1 min before.
+REST_AFTER_SECONDS = 90 * 60
+REST_SECONDS = 15 * 60
+REST_REMINDER_MINUTES = (20, 10, 1)
 # A real break of this long (screen off / paused / away) resets the
 # continuous-use streak, same as completing the forced rest.
 REST_BREAK_RESET_SECONDS = 10 * 60

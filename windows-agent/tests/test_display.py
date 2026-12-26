@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.9.27")
+        self.assertEqual(APP_VERSION, "0.9.28")
         self.assertIsNotNone(ov.version_label)
 
     def test_countdown_on_every_monitor(self):
@@ -235,7 +235,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.9.27" in t for t in texts))
+            self.assertTrue(any("v0.9.28" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message

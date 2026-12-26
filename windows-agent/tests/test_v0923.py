@@ -374,7 +374,7 @@ class TestDefaultsAndVersion(unittest.TestCase):
             self.assertEqual(f.read().count("    overlay.run()\n"), 1)
 
     def test_version_0923(self):
-        self.assertEqual(APP_VERSION, "0.9.27")
+        self.assertEqual(APP_VERSION, "0.9.28")
 
 
 if __name__ == "__main__":

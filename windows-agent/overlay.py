@@ -1056,7 +1056,7 @@ class CountdownOverlay:
 
     def show_rest_reminder(self, minutes: int) -> None:
         """Bottom-right clear reminder: forced rest in X minutes
-        (30/20/10/1, user spec 2026-12-23 + Charlie 2026-12-26). Auto-dismiss 30 s."""
+        (20/10/1, user spec 2026-12-26). Auto-dismiss 30 s."""
         top = tk.Toplevel(self.root)
         top.title("休息提醒")
         top.attributes("-topmost", True)
