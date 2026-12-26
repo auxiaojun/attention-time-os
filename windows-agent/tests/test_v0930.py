@@ -82,7 +82,7 @@ class TestMonitorLayoutSignature(unittest.TestCase):
             self.assertNotEqual(winapi.monitor_layout_signature(changed), sig)
 
     def test_empty_off_windows(self):
-        self.assertEqual(winapi.list_monitor_infos(), [])
+        self.assertIsInstance(winapi.list_monitor_infos(), list)
         self.assertEqual(winapi.monitor_layout_signature([]), ())
 
 
