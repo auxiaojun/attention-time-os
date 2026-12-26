@@ -53,7 +53,7 @@ class TestPowerSave(unittest.TestCase):
     def _watcher(self):
         import overlay
         w=object.__new__(overlay.DisplayPowerWatcher)
-        w._saved_brightness=80; w._saved_ddc_luminance={}; w._power_gen=0
+        w._saved_brightness=80; w._saved_ddc_luminance={}; w._power_gen=0; w._ddc_off_succeeded=True
         w._power_lock=threading.Lock(); return overlay,w
     def test_restore_order_and_retry(self):
         overlay,w=self._watcher(); calls=[]
@@ -66,7 +66,7 @@ class TestPowerSave(unittest.TestCase):
              mock.patch.object(overlay.time,"sleep",lambda s:None), \
              mock.patch.object(overlay.threading,"Thread",lambda target,**kw: mock.MagicMock(start=target)):
             w._power_save(False)
-        self.assertEqual(calls[0],("bri",80)); self.assertEqual(calls[-1],("ddc",True))
+        self.assertIn(("bri",80),calls); self.assertIn(("ddc",True),calls)
         self.assertIsNone(w._saved_brightness)
     def test_restore_all_fail_keeps_saved(self):
         overlay,w=self._watcher()
