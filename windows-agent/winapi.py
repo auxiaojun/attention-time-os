@@ -154,18 +154,22 @@ def parse_session_info_ex(raw: bytes) -> tuple[int, int, int] | None:
     return int(session_id), int(state), int(flags)
 
 
-def set_monitors_power_ddc(on: bool) -> int:
-    """DDC/CI power for physical monitors (VCP 0xD6: 1=on, 4=off).
+def set_monitors_power_ddc_detail(
+    on: bool,
+    *,
+    use_luminance: bool = False,
+    saved_luminance: dict[str, int] | None = None,
+) -> tuple[int, str, dict[str, int]]:
+    """DDC/CI control for physical monitors.
 
-    Used by black-cover 熄屏听 (v0.3.4) to truly power the external
-    Dell off while the system stays awake — SC_MONITORPOWER would
-    sleep the whole S0-standby laptop. Internal panels normally
-    reject DDC power (brightness handles them instead); failures
-    are ignored per monitor. Returns how many monitors accepted.
-    Value 4 (off/standby), never 5 (hard power off may kill the
-    DDC channel needed to wake it again)."""
+    Default mode uses VCP 0xD6 (1=on, 4=standby/off).
+    Optional luminance mode (VCP 0x10) sets brightness 0 / restores
+    saved values without dropping the DDC channel on picky Dell panels.
+
+    Returns (ok_count, summary_str, new_saved_luminance).
+    """
     if os.name != "nt":
-        return 0
+        return 0, "non_nt", {}
     try:
         import ctypes
         from ctypes import wintypes
@@ -181,37 +185,96 @@ def set_monitors_power_ddc(on: bool) -> int:
 
         user32 = ctypes.windll.user32
         dxva2 = ctypes.windll.dxva2
-        hmonitors = []
+        kernel32 = ctypes.windll.kernel32
+
         proc_type = ctypes.WINFUNCTYPE(
             wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
             ctypes.POINTER(RECT), wintypes.LPARAM)
 
+        # Explicit 64-bit safe signatures (prevent HMONITOR truncation).
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        user32.EnumDisplayMonitors.argtypes = [
+            wintypes.HDC, ctypes.POINTER(RECT), proc_type, wintypes.LPARAM]
+        dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+        dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes = [
+            wintypes.HMONITOR, ctypes.POINTER(wintypes.DWORD)]
+        dxva2.GetPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+        dxva2.GetPhysicalMonitorsFromHMONITOR.argtypes = [
+            wintypes.HMONITOR, wintypes.DWORD, ctypes.POINTER(PHYSICAL_MONITOR)]
+        dxva2.SetVCPFeature.restype = wintypes.BOOL
+        dxva2.SetVCPFeature.argtypes = [
+            wintypes.HANDLE, ctypes.c_ubyte, wintypes.DWORD]
+        dxva2.GetVCPFeatureAndVCPFeatureReply.restype = wintypes.BOOL
+        dxva2.GetVCPFeatureAndVCPFeatureReply.argtypes = [
+            wintypes.HANDLE, ctypes.c_ubyte, ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+        dxva2.DestroyPhysicalMonitors.restype = wintypes.BOOL
+        dxva2.DestroyPhysicalMonitors.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(PHYSICAL_MONITOR)]
+        kernel32.GetLastError.restype = wintypes.DWORD
+        kernel32.GetLastError.argtypes = []
+
+        hmonitors: list[int] = []
+
         def _cb(hmon, _hdc, _lprc, _lparam):
-            hmonitors.append(hmon)
+            if hmon:
+                hmonitors.append(int(hmon))
             return True
 
         cb = proc_type(_cb)
-        user32.EnumDisplayMonitors(None, None, cb, 0)
+        if not user32.EnumDisplayMonitors(None, None, cb, 0):
+            return 0, f"enum_fail:{kernel32.GetLastError()}", {}
+
         done = 0
-        for hmon in hmonitors:
+        notes: list[str] = []
+        new_saved: dict[str, int] = dict(saved_luminance or {})
+        for idx, hmon in enumerate(hmonitors):
             count = wintypes.DWORD(0)
             if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(
-                    hmon, ctypes.byref(count)) or count.value == 0:
+                    wintypes.HMONITOR(hmon), ctypes.byref(count)) or count.value == 0:
+                notes.append(f"h{idx}:num_fail:{kernel32.GetLastError()}")
                 continue
             arr = (PHYSICAL_MONITOR * count.value)()
             if not dxva2.GetPhysicalMonitorsFromHMONITOR(
-                    hmon, count.value, arr):
+                    wintypes.HMONITOR(hmon), count.value, arr):
+                notes.append(f"h{idx}:get_fail:{kernel32.GetLastError()}")
                 continue
             try:
-                for pm in arr:
-                    if dxva2.SetVCPFeature(pm.hPhysicalMonitor, 0xD6,
-                                           1 if on else 4):
+                for p_idx, pm in enumerate(arr):
+                    desc = (pm.szPhysicalMonitorDescription or f"m{idx}_{p_idx}").strip()[:24]
+                    key = f"{idx}:{p_idx}:{desc}"
+                    if use_luminance:
+                        if on:
+                            target = int(new_saved.get(key, 70))
+                            ok = dxva2.SetVCPFeature(pm.hPhysicalMonitor, 0x10, target)
+                        else:
+                            cur = wintypes.DWORD(0)
+                            mx = wintypes.DWORD(0)
+                            if dxva2.GetVCPFeatureAndVCPFeatureReply(
+                                    pm.hPhysicalMonitor, 0x10, None,
+                                    ctypes.byref(cur), ctypes.byref(mx)):
+                                if cur.value > 0:
+                                    new_saved[key] = int(cur.value)
+                            ok = dxva2.SetVCPFeature(pm.hPhysicalMonitor, 0x10, 0)
+                    else:
+                        ok = dxva2.SetVCPFeature(
+                            pm.hPhysicalMonitor, 0xD6, 1 if on else 4)
+                    if ok:
                         done += 1
+                        notes.append(f"{desc}:ok")
+                    else:
+                        notes.append(f"{desc}:err={kernel32.GetLastError()}")
             finally:
                 dxva2.DestroyPhysicalMonitors(count.value, arr)
-        return done
-    except Exception:
-        return 0
+        return done, ";".join(notes)[:180], new_saved
+    except Exception as exc:
+        return 0, f"exc:{type(exc).__name__}", {}
+
+
+def set_monitors_power_ddc(on: bool) -> int:
+    """Backward-compatible wrapper returning ok monitor count."""
+    done, _detail, _saved = set_monitors_power_ddc_detail(on)
+    return done
 
 
 class WinApi:

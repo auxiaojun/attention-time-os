@@ -23,22 +23,83 @@ from tkinter import ttk
 
 from core import format_remaining
 from diag_log import log_event
-def _write_ov_diag(**kw):
+import json as _json
+
+_OV_DIAG_LOCK = threading.Lock()
+
+
+def _program_data_dir() -> str:
+    base = os.environ.get("ProgramData", r"C:\ProgramData") if os.name == "nt" else "/tmp"
+    return os.path.join(base, "AttentionTimeOS")
+
+
+def _write_ov_diag(**kw) -> None:
     try:
-        import json as _j, os as _o
-        d=_o.path.join(_o.environ.get("ProgramData",r"C:\ProgramData"),"AttentionTimeOS")
-        _o.makedirs(d,exist_ok=True)
-        p=_o.path.join(d,"ov_diag.json")
-        cur={}
-        try: cur=_j.load(open(p))
-        except Exception: pass
-        cur.update(kw); cur['ov_diag_ts']=__import__('time').time(); open(p,"w").write(_j.dumps(cur))
-    except Exception: pass
+        d = _program_data_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "ov_diag.json")
+        with _OV_DIAG_LOCK:
+            cur = {}
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = _json.load(f)
+                    if isinstance(loaded, dict):
+                        cur = loaded
+            except Exception:
+                pass
+            cur.update(kw)
+            cur["ov_diag_ts"] = time.time()
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                _json.dump(cur, f)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _power_restore_path() -> str:
+    return os.path.join(_program_data_dir(), "power_restore.json")
+
+
+def _save_power_restore(brightness: int | None, ddc_off: bool,
+                        ddc_luminance: dict[str, int] | None = None) -> None:
+    try:
+        d = _program_data_dir()
+        os.makedirs(d, exist_ok=True)
+        path = _power_restore_path()
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump({
+                "brightness": brightness,
+                "ddc_off": bool(ddc_off),
+                "ddc_luminance": ddc_luminance or {},
+                "ts": time.time(),
+            }, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _clear_power_restore() -> None:
+    try:
+        os.remove(_power_restore_path())
+    except OSError:
+        pass
+
+
+def _load_power_restore() -> dict | None:
+    try:
+        with open(_power_restore_path(), "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
 from version import APP_VERSION
-from winapi import list_monitor_rects, set_monitors_power_ddc
+from winapi import (list_monitor_rects, set_monitors_power_ddc,
+                    set_monitors_power_ddc_detail)
 
 # WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
 WM_POWERBROADCAST = 0x0218
@@ -109,6 +170,9 @@ class DisplayPowerWatcher:
         # darken screens after the user already woke them.
         self._power_gen = 0
         self._power_lock = threading.Lock()
+        self._saved_ddc_luminance: dict[str, int] = {}
+        self.on_display_resume = None
+        self.on_hold_timeout = None
 
     # How often the report file is rewritten with the last known state
     # + idle time. Must stay well under the service's 10 s staleness
@@ -142,6 +206,24 @@ class DisplayPowerWatcher:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _last_input_tick(self) -> int | None:
+        """Raw LASTINPUTINFO.dwTime for this user session."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint),
+                            ("dwTime", ctypes.c_uint)]
+
+            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+            if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                return int(info.dwTime) & 0xFFFFFFFF
+        except Exception:
+            pass
+        return None
 
     def _idle_ms(self) -> int | None:
         """ms since last keyboard/mouse input in THIS (user) session.
@@ -186,13 +268,19 @@ class DisplayPowerWatcher:
             return
         try:
             import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+            kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
             ES_CONTINUOUS = 0x80000000
             ES_SYSTEM_REQUIRED = 0x00000001
             ES_DISPLAY_REQUIRED = 0x00000002
             flags = ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if hold else 0)
-            _r=ctypes.windll.kernel32.SetThreadExecutionState(flags); log_event('overlay','es_state',hold=hold,ret=_r); _write_ov_diag(ov_es_ret=int(_r))
-        except Exception:
-            pass
+            ret = int(kernel32.SetThreadExecutionState(flags))
+            log_event("overlay", "es_state", hold=hold, ret=ret, ret_hex=f"0x{ret:08x}")
+            _write_ov_diag(ov_es_ret=ret, ov_es_ok=(ret != 0))
+        except Exception as exc:
+            log_event("overlay", "es_state_err", err=str(exc))
 
     def _hold_loop(self) -> None:
         # Never returns while the watcher lives: if it exited on
@@ -213,8 +301,8 @@ class DisplayPowerWatcher:
                     time.monotonic() - held_since > self.HOLD_MAX_SECONDS:
                 self._hold_requested.clear()
                 if self._manual_off:
-                    self.set_manual_off(False,reason='overlay')
-                    cb = getattr(self, "on_display_resume", None)
+                    self.set_manual_off(False, reason="hold_cap")
+                    cb = getattr(self, "on_hold_timeout", None)
                     if cb:
                         cb()
                 continue
@@ -258,6 +346,8 @@ class DisplayPowerWatcher:
             return True
 
     def _nudge_cursor(self) -> None:
+        if getattr(self,'_manual_off',False):
+            return
         """Force the cursor plane to redraw after displays wake.
 
         Waking from monitor-power-off (熄屏听, then Esc) left the
@@ -293,11 +383,12 @@ class DisplayPowerWatcher:
         while not self._stop.wait(self.REFRESH_SECONDS):
             self._write_report()
 
-    def _panel_brightness(self, set_to: int | None = None) -> int | None:
-        """Get (set_to=None) or set internal-panel brightness % via
-        WMI. Best-effort; None on any failure (desktop, no panel)."""
+    # Set True only if live diag proves Dell drops DDC channel on 0xD6=4.
+    DDC_USE_LUMINANCE = False
+    def _panel_brightness_detail(self, set_to: int | None = None) -> tuple[int | None, str]:
+        """Get (set_to=None) -> (brightness, err) or set -> (rc, err)."""
         if os.name != "nt":
-            return None
+            return None, "non_nt"
         try:
             import subprocess
             if set_to is None:
@@ -305,56 +396,136 @@ class DisplayPowerWatcher:
                       "-ClassName WmiMonitorBrightness "
                       "| Select-Object -First 1).CurrentBrightness")
             else:
+                val = max(0, min(100, int(set_to)))
                 ps = ("Get-CimInstance -Namespace root/WMI "
                       "-ClassName WmiMonitorBrightnessMethods "
                       "| Invoke-CimMethod -MethodName WmiSetBrightness "
-                      f"-Arguments @{{Timeout=0; Brightness={int(set_to)}}}"
+                      f"-Arguments @{{Timeout=0; Brightness={val}}}"
                       " | Out-Null")
             r = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive",
                  "-Command", ps],
                 capture_output=True, text=True, timeout=15,
                 creationflags=0x08000000)  # CREATE_NO_WINDOW
-            if set_to is None and r.returncode == 0:
-                return int(r.stdout.strip())
-            if set_to is not None:
-                return r.returncode
-        except Exception:
-            pass
-        return None
+            err = (r.stderr or "").strip().replace("\n", " ")[:160]
+            if set_to is None:
+                if r.returncode == 0 and r.stdout.strip():
+                    return int(r.stdout.strip()), ""
+                return None, err or f"rc={r.returncode}"
+            return int(r.returncode), err
+        except Exception as exc:
+            return None, f"{type(exc).__name__}:{str(exc)[:100]}"
+
+    def _panel_brightness(self, set_to: int | None = None) -> int | None:
+        val, _err = self._panel_brightness_detail(set_to)
+        return val
+
+    def restore_persisted_power_state(self) -> None:
+        """Startup self-heal: restore brightness/DDC if a previous overlay
+        crashed or was killed while screens were darkened."""
+        data = _load_power_restore()
+        if not data:
+            return
+        def _work():
+            with self._power_lock:
+                bri = data.get("brightness")
+                if isinstance(bri, int) and bri > 0:
+                    rc, err = self._panel_brightness_detail(bri)
+                    _write_ov_diag(ov_bri_restore_rc=(-1 if rc is None else rc),
+                                   ov_bri_restore_err=f"heal:{err}"[:160])
+                if data.get("ddc_off"):
+                    done, detail, _ = set_monitors_power_ddc_detail(
+                        True,
+                        use_luminance=self.DDC_USE_LUMINANCE,
+                        saved_luminance=data.get("ddc_luminance") or {})
+                    _write_ov_diag(ov_ddc_on_ok=int(done),
+                                   ov_ddc_on_detail=f"heal:{detail}"[:180])
+                _clear_power_restore()
+        threading.Thread(target=_work, daemon=True, name="power-heal").start()
 
     def _power_save(self, save: bool) -> None:
-        log_event('overlay','power_save',save=save,saved_brightness=self._saved_brightness); _write_ov_diag(ov_monitor_rects=str(list_monitor_rects()))
-        """External monitor DDC off/on + panel brightness 0/restore.
-        Runs on a thread: PowerShell WMI calls take ~1 s and must
-        not block the Tk loop or the dismiss path."""
-        self._power_gen += 1
-        gen = self._power_gen
+        """External monitor DDC off/on + panel brightness 0/restore."""
+        with self._power_lock:
+            self._power_gen += 1
+            gen = self._power_gen
+            saved_bri_snap = self._saved_brightness
+        log_event("overlay", "power_save", save=save, saved_brightness=saved_bri_snap)
+        _write_ov_diag(ov_monitor_rects=str(list_monitor_rects()))
 
         def work():
-            # Serialized: a rapid dismiss waits for the save thread
-            # to finish, then restores — never interleaved.
             with self._power_lock:
+                if gen != self._power_gen:
+                    return
                 if save:
-                    current = self._panel_brightness()
+                    current, cur_err = self._panel_brightness_detail()
                     if gen != self._power_gen:
                         return
-                    _write_ov_diag(ov_bri_saved=(-1 if current is None else int(current)))
+                    _write_ov_diag(
+                        ov_bri_saved=(-1 if current is None else int(current)),
+                        ov_bri_save_err=cur_err,
+                    )
                     if current is not None and current > 0:
                         self._saved_brightness = current
-                        self._panel_brightness(0)
+                        _save_power_restore(current, False, self._saved_ddc_luminance)
+                        rc, err = self._panel_brightness_detail(0)
+                        if rc != 0:
+                            log_event("overlay", "bri_off_fail", rc=rc, err=err)
                     if gen != self._power_gen:
                         return
-                    _ok=set_monitors_power_ddc(False); log_event('overlay','ddc_off',ok=_ok); _write_ov_diag(ov_ddc_off_ok=int(_ok or 0))
+                    done, detail, new_lum = set_monitors_power_ddc_detail(
+                        False,
+                        use_luminance=self.DDC_USE_LUMINANCE,
+                        saved_luminance=self._saved_ddc_luminance)
+                    self._saved_ddc_luminance = new_lum
+                    if done > 0 or (self._saved_brightness is not None):
+                        _save_power_restore(
+                            self._saved_brightness, done > 0, self._saved_ddc_luminance)
+                    log_event("overlay", "ddc_off", ok=done, detail=detail)
+                    _write_ov_diag(ov_ddc_off_ok=int(done), ov_ddc_off_detail=detail)
                 else:
-                    _ok=set_monitors_power_ddc(True); log_event('overlay','ddc_on',ok=_ok); _write_ov_diag(ov_ddc_on_ok=int(_ok or 0))
+                    # 1. Restore internal panel brightness FIRST (avoid blocking behind DDC I2C).
+                    bri_ok = True
+                    target = self._saved_brightness
+                    if target is not None:
+                        bri_ok = False
+                        last_rc, last_err = None, ""
+                        for delay in (0.0, 1.0, 3.0):
+                            if delay > 0:
+                                time.sleep(delay)
+                            if gen != self._power_gen:
+                                return
+                            last_rc, last_err = self._panel_brightness_detail(target)
+                            if last_rc == 0:
+                                bri_ok = True
+                                self._saved_brightness = None
+                                break
+                        _write_ov_diag(
+                            ov_bri_restore_rc=(-1 if last_rc is None else int(last_rc)),
+                            ov_bri_restore_err=last_err,
+                        )
+                        log_event("overlay", "bri_restore", ok=bri_ok, rc=last_rc, err=last_err)
+                    # 2. Restore external monitor DDC with retries.
                     if gen != self._power_gen:
                         return
-                    if self._saved_brightness is not None:
-                        _rc=self._panel_brightness(self._saved_brightness); _write_ov_diag(ov_bri_restore_rc=(-1 if _rc is None else int(_rc)))
-                        self._saved_brightness = None
-        threading.Thread(target=work, daemon=True,
-                         name="power-save").start()
+                    ddc_ok = 0
+                    ddc_detail = ""
+                    for delay in (0.0, 0.6, 1.8):
+                        if delay > 0:
+                            time.sleep(delay)
+                        if gen != self._power_gen:
+                            return
+                        ddc_ok, ddc_detail, _ = set_monitors_power_ddc_detail(
+                            True,
+                            use_luminance=self.DDC_USE_LUMINANCE,
+                            saved_luminance=self._saved_ddc_luminance)
+                        if ddc_ok > 0:
+                            break
+                    log_event("overlay", "ddc_on", ok=ddc_ok, detail=ddc_detail)
+                    _write_ov_diag(ov_ddc_on_ok=int(ddc_ok), ov_ddc_on_detail=ddc_detail)
+                    if bri_ok:
+                        _clear_power_restore()
+
+        threading.Thread(target=work, daemon=True, name="power-save").start()
 
     def set_manual_off(self, off: bool, reason='unknown') -> None:
         log_event('overlay','set_manual_off',off=off,reason=reason,manual_off=self._manual_off,on=self._on); _write_ov_diag(ov_last_ev=f'set_manual_off:{off}:{reason}',file_manual_off=off)
@@ -691,57 +862,100 @@ class CountdownOverlay:
     def show_black_cover(self, on_dismiss) -> None:
         if self.cover_shown:
             return
-        self._black_covers = []
-        self._cover_dismiss = on_dismiss
-        self._cover_shown_at = time.monotonic(); _write_ov_diag(ov_cover_shown=True)
-        self._cover_mouse_at = None
+        covers = []
         rects = list_monitor_rects() or [
             (0, 0, self.root.winfo_screenwidth(),
              self.root.winfo_screenheight())]
-        for (x, y, mw, mh) in rects:
-            cover = tk.Toplevel(self.root)
-            cover.attributes("-topmost", True)
-            cover.overrideredirect(True)
-            cover.protocol("WM_DELETE_WINDOW", lambda: None)
-            cover.configure(bg="black", cursor="none")
-            cover.geometry(f"{mw}x{mh}{x:+d}{y:+d}")
-            cover.bind("<Key>", lambda e: self.dismiss_black_cover(reason="key"))
-            cover.bind("<Button>", lambda e: self.dismiss_black_cover(reason="click"))
-            cover.bind("<Motion>", self._cover_motion)
-            self._black_covers.append(cover)
+        try:
+            for (x, y, mw, mh) in rects:
+                cover = tk.Toplevel(self.root)
+                cover.attributes("-topmost", True)
+                cover.overrideredirect(True)
+                cover.protocol("WM_DELETE_WINDOW", lambda: None)
+                cover.configure(bg="black", cursor="none")
+                cover.geometry(f"{mw}x{mh}{x:+d}{y:+d}")
+                cover.bind("<Key>", lambda e: self.dismiss_black_cover(reason="key"))
+                cover.bind("<Button>", lambda e: self.dismiss_black_cover(reason="click"))
+                cover.bind("<Motion>", self._cover_motion)
+                covers.append(cover)
+        except Exception as exc:
+            for c in covers:
+                try:
+                    c.destroy()
+                except Exception:
+                    pass
+            log_event("overlay", "show_cover_fail", err=str(exc))
+            _write_ov_diag(ov_cover_shown=False, ov_last_ev=f"show_cover_fail:{type(exc).__name__}")
+            return
+        self._black_covers = covers
+        self._cover_dismiss = on_dismiss
+        self._cover_shown_at = time.monotonic()
+        self._cover_mouse_at = None
+        # Wake state machine initialized by overlay_host _wake_poll.
+        self._wake_armed = False
+        self._wake_baseline_input_tick = None
         try:
             self._black_covers[0].focus_force()
         except Exception:
             pass
+        _write_ov_diag(ov_cover_shown=True, ov_last_ev="show_cover")
 
     def _cover_motion(self, event) -> None:
-        # Ignore the click-release jitter right after showing, and
-        # tiny movements; a real mouse move dismisses.
         if time.monotonic() - self._cover_shown_at < 1.5:
             return
         pos = (event.x_root, event.y_root)
         if self._cover_mouse_at is None:
             self._cover_mouse_at = pos
             return
-        if abs(pos[0] - self._cover_mouse_at[0]) + \
-                abs(pos[1] - self._cover_mouse_at[1]) > 8:
+        if abs(pos[0] - self._cover_mouse_at[0]) + abs(pos[1] - self._cover_mouse_at[1]) > 8:
             self.dismiss_black_cover(reason='motion')
-
 
     def _fg_is_cover(self):
         try:
             import ctypes
-            fg = ctypes.windll.user32.GetForegroundWindow()
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetAncestor.restype = wintypes.HWND
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            fg = user32.GetForegroundWindow()
+            if not fg:
+                return False
             covers = getattr(self, "_black_covers", []) or []
-            return fg in [c.winfo_id() for c in covers]
+            cover_hwnds = set()
+            for c in covers:
+                try:
+                    frame_hex = c.wm_frame()
+                    if frame_hex:
+                        cover_hwnds.add(int(frame_hex, 16))
+                except Exception:
+                    pass
+                try:
+                    wid = c.winfo_id()
+                    cover_hwnds.add(int(wid))
+                    root_hwnd = user32.GetAncestor(wintypes.HWND(wid), 2)  # GA_ROOT
+                    if root_hwnd:
+                        cover_hwnds.add(int(root_hwnd))
+                except Exception:
+                    pass
+            return int(fg) in cover_hwnds
         except Exception:
             return None
-    def dismiss_black_cover(self, reason='unknown') -> None:
-        log_event('overlay','dismiss_cover',reason=reason,shown=self.cover_shown,fg_is_cover=self._fg_is_cover()); _fg=self._fg_is_cover(); _write_ov_diag(ov_fg_is_cover=(-1 if _fg is None else int(bool(_fg))),ov_last_ev=f'dismiss:{reason}',ov_cover_shown=False)
+
+    def dismiss_black_cover(self, reason="unknown") -> None:
         covers = getattr(self, "_black_covers", None)
         if not covers:
-            log_event('overlay','dismiss_no_cover',reason=reason); return
+            return
+        fg = self._fg_is_cover()
+        log_event("overlay", "dismiss_cover", reason=reason, shown=True, fg_is_cover=fg)
+        _write_ov_diag(
+            ov_fg_is_cover=(-1 if fg is None else int(bool(fg))),
+            ov_last_ev=f"dismiss:{reason}",
+            ov_cover_shown=False,
+        )
         self._black_covers = []
+        self._wake_armed = False
+        self._wake_baseline_input_tick = None
         for cover in covers:
             try:
                 cover.destroy()

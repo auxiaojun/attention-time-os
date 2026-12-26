@@ -535,9 +535,9 @@ class Agent:
                     (PARENT_MODE_IDLE_TIMEOUT_SECONDS <= idle < 10**6) or \
                     time.monotonic() - self.parent_mode_since >= 600:
                 self.end_parent_mode()
-        # Display判定: only authenticated pipe report + workstation
-        # lock. Forgeable file channel never decides; pipe expired
-        # (overlay killed) fail-closed = display ON.
+        # Display判定: fresh authenticated pipe report wins; pipe
+        # expired falls back to self.api.display_on() (display_state
+        # file), workstation lock overrides both.
         try:
             _locked_ws = bool(self.api.is_workstation_locked())
         except Exception:
@@ -849,13 +849,49 @@ class Agent:
                     "streak_seconds": self.state.streak_seconds,
                     "lease_remaining_seconds": self.state.lease_remaining_seconds,
                     "pipe_display_on": bool(getattr(self, "_pipe_display_on", True)),
-                    "pipe_display_age_ms": int((time.monotonic() - getattr(self, "_pipe_display_at", 0)) * 1000),
-                    "counting": bool(getattr(self, "_last_counting", False)), "file_display_on": bool(self.api.display_on()), "ov_diag_ts": getattr(self,"_ov_diag_ts",0), "ov_last_ev": getattr(self,"_ov_last_ev",""), "ov_fg_is_cover": int(getattr(self,"_ov_fg_is_cover",0)), "ov_es_ret": getattr(self,"_ov_es_ret",0), "ov_ddc_off_ok": getattr(self,"_ov_ddc_off_ok",0), "ov_ddc_on_ok": getattr(self,"_ov_ddc_on_ok",0), "ov_bri_saved": getattr(self,"_ov_bri_saved",0), "ov_bri_restore_rc": getattr(self,"_ov_bri_restore_rc",0), "ov_monitor_rects": getattr(self,"_ov_monitor_rects",""), "file_writer_pid": getattr(self,"_file_writer_pid",0), "file_writer_sid": getattr(self,"_file_writer_sid",0), "file_console_sid": getattr(self,"_file_console_sid",0), "file_manual_off": bool(getattr(self,"_file_manual_off",False)), "ov_cover_shown": bool(getattr(self,"_ov_cover_shown",False)), "service_uptime_s": int(time.monotonic()-getattr(self,"_started_at",time.monotonic())), "pipe_display_ever_ok": getattr(self,"_pipe_display_at",None) is not None, **(self._pin_pipe.diag_snapshot() if hasattr(self,"_pin_pipe") else {}),
+                    "pipe_display_age_ms": (
+                        int((time.monotonic() - self._pipe_display_at) * 1000)
+                        if getattr(self, "_pipe_display_at", None) is not None else -1
+                    ),
+                    "pipe_display_ever_ok": getattr(self, "_pipe_display_at", None) is not None,
+                    "counting": bool(getattr(self, "_last_counting", False)),
+                    "file_display_on": bool(self.api.display_on()),
+                    "ov_diag_ts": getattr(self, "_ov_diag_ts", 0),
+                    "ov_poll_ts": getattr(self, "_ov_poll_ts", 0),
+                    "ov_last_ev": getattr(self, "_ov_last_ev", ""),
+                    "ov_fg_is_cover": int(getattr(self, "_ov_fg_is_cover", -1)),
+                    "ov_es_ret": getattr(self, "_ov_es_ret", 0),
+                    "ov_es_ok": bool(getattr(self, "_ov_es_ok", False)),
+                    "ov_ddc_off_ok": getattr(self, "_ov_ddc_off_ok", 0),
+                    "ov_ddc_off_detail": getattr(self, "_ov_ddc_off_detail", ""),
+                    "ov_ddc_on_ok": getattr(self, "_ov_ddc_on_ok", 0),
+                    "ov_ddc_on_detail": getattr(self, "_ov_ddc_on_detail", ""),
+                    "ov_bri_saved": getattr(self, "_ov_bri_saved", -1),
+                    "ov_bri_save_err": getattr(self, "_ov_bri_save_err", ""),
+                    "ov_bri_restore_rc": getattr(self, "_ov_bri_restore_rc", -1),
+                    "ov_bri_restore_err": getattr(self, "_ov_bri_restore_err", ""),
+                    "ov_monitor_rects": getattr(self, "_ov_monitor_rects", ""),
+                    "ov_cover_shown": bool(getattr(self, "_ov_cover_shown", False)),
+                    "ov_wake_armed": bool(getattr(self, "_ov_wake_armed", False)),
+                    "ov_pipe_fail_stage": getattr(self, "_ov_pipe_fail_stage", ""),
+                    "ov_pipe_fail_err": getattr(self, "_ov_pipe_fail_err", 0),
+                    "ov_pipe_ok_ts": getattr(self, "_ov_pipe_ok_ts", 0),
+                    "file_writer_pid": getattr(self, "_file_writer_pid", 0),
+                    "file_writer_sid": getattr(self, "_file_writer_sid", 0),
+                    "file_console_sid": getattr(self, "_file_console_sid", 0),
+                    "file_manual_off": bool(getattr(self, "_file_manual_off", False)),
+                    "service_uptime_s": int(time.monotonic() - getattr(self, "_started_at", time.monotonic())),
+                    **(self._pin_pipe.diag_snapshot() if hasattr(self, "_pin_pipe") else {}),
                 })
                 sent_used = self._used_since_sync
                 sent_lease_id = self.state.lease_id
+            _hb_display_on = (
+                bool(getattr(self, "_pipe_display_on", True))
+                if time.monotonic() - getattr(self, "_pipe_display_at", 0) < 10
+                else bool(self.api.display_on())
+            )
             resp = self.client.heartbeat(
-                sent_used, bool(getattr(self, '_pipe_display_on', True)) if time.monotonic() - getattr(self, '_pipe_display_at', 0) < 10 else True,
+                sent_used, _hb_display_on,
                 self.api.monotonic_ms(), sent_lease_id, diag=diag)
         except Exception:
             return  # offline/bad response: lease enforcement continues

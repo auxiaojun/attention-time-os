@@ -214,6 +214,53 @@ def _acquire_single_instance() -> bool:
         return True
 
 
+WAKE_VKS = (0x1B, 0x0D, 0x20, 0x01, 0x02)
+
+
+def wake_check_once(overlay, watcher, user32=None, now=None) -> None:
+    """100ms wake detector while black cover is shown (v0.9.22)."""
+    if not getattr(overlay, "cover_shown", False):
+        return
+    # 4h hold-cap safety net: if watcher exited manual_off, drop cover.
+    if watcher is not None and not getattr(watcher, "_manual_off", True):
+        overlay.dismiss_black_cover(reason="manual_off_cleared")
+        return
+    shown_at = getattr(overlay, "_cover_shown_at", 0.0)
+    if (now if now is not None else time.monotonic()) - shown_at < 1.5:
+        return
+    if user32 is None:
+        if os.name != "nt":
+            return
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+
+    # Arm only after all wake buttons/keys are released (avoids instant
+    # self-dismiss from clicking 熄屏听 button).
+    if not getattr(overlay, "_wake_armed", False):
+        if any(user32.GetAsyncKeyState(k) & 0x8000 for k in WAKE_VKS):
+            return
+        for k in WAKE_VKS:
+            user32.GetAsyncKeyState(k)  # flush stale 0x0001 transition bits
+        overlay._wake_baseline_input_tick = (
+            watcher._last_input_tick() if watcher is not None else None)
+        overlay._wake_armed = True
+        return
+
+    # Primary signal: session-wide GetLastInputInfo (any key/click/move,
+    # independent of cover focus and UIPI).
+    if watcher is not None:
+        base_tick = getattr(overlay, "_wake_baseline_input_tick", None)
+        cur_tick = watcher._last_input_tick()
+        if base_tick is not None and cur_tick is not None and cur_tick != base_tick:
+            overlay.dismiss_black_cover(reason="last_input")
+            return
+
+    # Secondary signal: async key state (held OR pressed since last poll).
+    if any(user32.GetAsyncKeyState(k) & 0x8001 for k in WAKE_VKS):
+        overlay.dismiss_black_cover(reason="async_key")
+
 def main() -> int:
     if os.name != "nt":
         print("overlay_host.py runs on Windows only.", file=sys.stderr)
@@ -259,15 +306,41 @@ def main() -> int:
 
     overlay = CountdownOverlay(on_screen_off, on_parent)
     if watcher is not None:
-        watcher.on_display_resume = lambda: setattr(overlay, '_resume_dismiss', True)
+        watcher.restore_persisted_power_state()
+        watcher.on_display_resume = None
+        watcher.on_hold_timeout = lambda: setattr(overlay, "_resume_dismiss", True)
+
+    _last_poll_diag = [0.0]
+
+    def wake_poll():
+        try:
+            wake_check_once(overlay, watcher)
+        except Exception:
+            pass
+        delay_ms = 100 if getattr(overlay, "cover_shown", False) else 500
+        overlay.root.after(delay_ms, wake_poll)
 
     def poll():
+        now = time.monotonic()
+        if now - _last_poll_diag[0] >= 5.0:
+            _last_poll_diag[0] = now
+            try:
+                from overlay import _write_ov_diag
+                _write_ov_diag(
+                    ov_poll_ts=time.time(),
+                    ov_cover_shown=bool(getattr(overlay, "cover_shown", False)),
+                    ov_wake_armed=bool(getattr(overlay, "_wake_armed", False)),
+                )
+            except Exception:
+                pass
         poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,
                   lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms(),
                   watcher=watcher)
         overlay.root.after(1000, poll)
 
+    overlay.root.after(200, wake_poll)
     overlay.root.after(1000, poll)
+    overlay.run()
     overlay.run()
     return 0
 

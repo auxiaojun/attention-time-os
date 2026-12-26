@@ -339,10 +339,22 @@ class PinPipeServer:
         return True
 
     def diag_snapshot(self):
-        return {"pipe_accept_count": getattr(self,"_accept_count",0),
-                "pipe_reject_count": getattr(self,"_reject_count",0),
-                "pipe_worker_timeouts": getattr(self,"_worker_timeouts",0),
-                "pipe_last_stage": getattr(self,"_last_stage",""), "pipe_last_err": getattr(self,"_last_err",0), "pipe_last_client_img": getattr(self,"_last_client_img",""), "pipe_last_reject_reason": getattr(self,"_last_reject_reason","")}
+        return {
+            "pipe_accept_count": getattr(self, "_accept_count", 0),
+            "pipe_reject_count": getattr(self, "_reject_count", 0),
+            "pipe_worker_timeouts": getattr(self, "_worker_timeouts", 0),
+            "pipe_read_fail_count": getattr(self, "_read_fail_count", 0),
+            "pipe_parse_none_count": getattr(self, "_parse_none_count", 0),
+            "pipe_exc_count": getattr(self, "_exc_count", 0),
+            "pipe_last_stage": getattr(self, "_last_stage", ""),
+            "pipe_last_err": getattr(self, "_last_err", 0),
+            "pipe_last_read_err": getattr(self, "_last_read_err", 0),
+            "pipe_last_action": getattr(self, "_last_action", ""),
+            "pipe_last_disp_ret": int(getattr(self, "_last_disp_ret", -1)),
+            "pipe_last_client_img": getattr(self, "_last_client_img", ""),
+            "pipe_last_reject_reason": getattr(self, "_last_reject_reason", ""),
+        }
+
     def stop(self) -> None:
         self._stop.set()
         # Unblock a pending ConnectNamedPipe by connecting once ourselves.
@@ -443,10 +455,13 @@ class PinPipeServer:
                 ok = kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
                                        ctypes.byref(read), None)
                 if not ok or read.value == 0:
+                    err = int(kernel32.GetLastError()) if not ok else 0
+                    self._read_fail_count = getattr(self, "_read_fail_count", 0) + 1
+                    self._last_read_err = err
+                    self._last_stage = "read_empty" if ok else "read_fail"
                     result["reply"] = None
                     return
                 raw = buf.raw[:read.value]
-                # Read until newline in case the request arrived split.
                 while not raw.endswith(b"\n") and len(raw) < MAX_REQUEST_BYTES:
                     ok = kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
                                            ctypes.byref(read), None)
@@ -455,15 +470,34 @@ class PinPipeServer:
                     raw += buf.raw[:read.value]
                 disp_fn = getattr(self, "_display_report_fn", None)
                 _req = parse_pin_request(raw)
-                if _req and _req.get("action") == "display_report" \
-                        and not _client_is_overlay(kernel32, handle):
-                    disp_fn = None
-                    self._reject_count = getattr(self,"_reject_count",0)+1
-                    self._last_stage = "reject_client"; self._last_reject_reason="client_not_overlay"; self._last_err=int(kernel32.GetLastError()); self._last_client_img=_client_image(kernel32,handle)
+                if _req is None:
+                    self._parse_none_count = getattr(self, "_parse_none_count", 0) + 1
+                    self._last_stage = "parse_none"
+                    self._last_action = f"bad:{len(raw)}"
+                else:
+                    self._last_action = str(_req.get("action", ""))
+                if _req and _req.get("action") == "display_report":
+                    img, img_err = _client_image_detail(kernel32, handle)
+                    if not _is_overlay_image_path(img):
+                        disp_fn = None
+                        self._reject_count = getattr(self, "_reject_count", 0) + 1
+                        self._last_stage = "reject_client"
+                        self._last_reject_reason = "client_not_overlay"
+                        self._last_err = img_err
+                        self._last_client_img = img
+                    else:
+                        self._last_stage = "disp_ok" if disp_fn is not None else "disp_fn_none"
+                def _tracked_disp(on, lock_up=False):
+                    ret = bool(disp_fn(on, lock_up))
+                    self._last_disp_ret = 1 if ret else 0
+                    return ret
                 result["reply"] = handle_pin_request(
                     raw, self._verify_fn, self._lockout_status_fn,
-                    getattr(self, "_rest_unlock_fn", None), disp_fn)
-            except Exception:
+                    getattr(self, "_rest_unlock_fn", None),
+                    _tracked_disp if disp_fn is not None else None)
+            except Exception as exc:
+                self._exc_count = getattr(self, "_exc_count", 0) + 1
+                self._last_stage = f"exc:{type(exc).__name__}"
                 result["reply"] = None
 
         worker = threading.Thread(target=_work, daemon=True)
@@ -482,62 +516,48 @@ class PinPipeServer:
             pass
 
 
-def _pipe_roundtrip(request: bytes, pipe_name: str,
-                    timeout_s: float) -> bytes | None:
-    """Send one request, read one reply. None on any failure (pipe
-    missing, connect timeout, write/read failure, empty reply).
-    Windows only; returns None immediately off Windows."""
+def _pipe_roundtrip_ex(request: bytes, pipe_name: str,
+                       timeout_s: float) -> tuple[bytes | None, str, int]:
+    """Like _pipe_roundtrip, returning (reply, stage, win_err)."""
     import os
     if os.name != "nt":
-        return None
+        return None, "non_nt", 0
     loaded = _load_win32()
     kernel32, _, wintypes = loaded
     if kernel32 is None:
-        return None
+        return None, "no_win32", 0
     import ctypes
     GENERIC_READ_WRITE = 0xC0000000
     OPEN_EXISTING = 3
     INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     deadline = time.monotonic() + max(0.5, timeout_s)
     handle = INVALID_HANDLE_VALUE
+    last_err = 0
     while time.monotonic() < deadline:
         handle = kernel32.CreateFileW(
             pipe_name, GENERIC_READ_WRITE, 0, None, OPEN_EXISTING,
-            0x00100000 | 0x00010000, None)  # SQOS present+identification
+            0x00100000 | 0x00010000, None)
         if handle != INVALID_HANDLE_VALUE and handle:
             break
+        last_err = int(kernel32.GetLastError())
         handle = INVALID_HANDLE_VALUE
         if not kernel32.WaitNamedPipeW(pipe_name, 200):
             time.sleep(0.1)
     if handle == INVALID_HANDLE_VALUE or not handle:
-        return None
-    # Verify server identity before sending PIN (pipe squat fix):
-    # server process must be in session 0 (SYSTEM service).
+        return None, "create_file", last_err
     try:
-        import ctypes as _ct
         pid = wintypes.DWORD(0)
-        if not kernel32.GetNamedPipeServerProcessId(
-                handle, _ct.byref(pid)):
-            kernel32.CloseHandle(handle)
-            return None
+        if not kernel32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
+            return None, "srv_pid", int(kernel32.GetLastError())
         sess = wintypes.DWORD(0xFFFFFFFF)
-        kernel32.ProcessIdToSessionId(pid.value, _ct.byref(sess))
+        if not kernel32.ProcessIdToSessionId(pid.value, ctypes.byref(sess)):
+            return None, "srv_sess_query", int(kernel32.GetLastError())
         if pid.value == 0 or sess.value != 0:
-            kernel32.CloseHandle(handle)
-            return None
-    except Exception:
-        try:
-            kernel32.CloseHandle(handle)
-        except Exception:
-            pass
-        return None
-    try:
+            return None, f"srv_sess:{sess.value}", int(pid.value)
         written = wintypes.DWORD(0)
         if not kernel32.WriteFile(handle, request, len(request),
                                   ctypes.byref(written), None):
-            return None
-        # Poll for the reply (PeekNamedPipe) so a dead server cannot
-        # block the overlay UI thread forever.
+            return None, "write", int(kernel32.GetLastError())
         buf = ctypes.create_string_buffer(MAX_REQUEST_BYTES)
         while time.monotonic() < deadline:
             avail = wintypes.DWORD(0)
@@ -547,17 +567,25 @@ def _pipe_roundtrip(request: bytes, pipe_name: str,
                     read = wintypes.DWORD(0)
                     if kernel32.ReadFile(handle, buf, MAX_REQUEST_BYTES - 1,
                                          ctypes.byref(read), None) and read.value:
-                        return buf.raw[:read.value]
-                    return None
+                        return buf.raw[:read.value], "ok", 0
+                    return None, "read", int(kernel32.GetLastError())
+            else:
+                return None, "peek_err", int(kernel32.GetLastError())
             time.sleep(0.05)
-        return None
-    except Exception:
-        return None
+        return None, "peek_timeout", 0
+    except Exception as exc:
+        return None, f"exc:{type(exc).__name__}", 0
     finally:
         try:
             kernel32.CloseHandle(handle)
         except Exception:
             pass
+
+
+def _pipe_roundtrip(request: bytes, pipe_name: str,
+                    timeout_s: float) -> bytes | None:
+    raw, _stage, _err = _pipe_roundtrip_ex(request, pipe_name, timeout_s)
+    return raw
 
 
 def verify_pin_via_pipe(pin: str, pipe_name: str = PIPE_NAME,
@@ -608,24 +636,82 @@ def rest_unlock_via_pipe(pipe_name: str = PIPE_NAME,
     return parse_pin_reply(raw)
 
 
+_last_pipe_diag_ts = 0.0
+
+
 def report_display_via_pipe(display_on: bool, lock_ui_up: bool = False,
                             pipe_name: str = PIPE_NAME,
                             timeout_s: float = 2.0) -> bool:
-    """Overlay -> service display report over the pipe (replaces
-    unauthenticated display_state.json as the trusted channel)."""
+    global _last_pipe_diag_ts
     try:
         req = (json.dumps({"action": "display_report",
                            "display_on": bool(display_on),
                            "lock_ui_up": bool(lock_ui_up)}) + "\n").encode()
-        raw = _pipe_roundtrip(req, pipe_name, timeout_s)
+        raw, stage, err = _pipe_roundtrip_ex(req, pipe_name, timeout_s)
+        now = time.monotonic()
         if not raw:
-            try:
-                from diag_log import log_event; log_event('overlay','pipe_client_fail')
-            except Exception: pass
+            if now - _last_pipe_diag_ts >= 5.0:
+                _last_pipe_diag_ts = now
+                try:
+                    from diag_log import log_event
+                    from overlay import _write_ov_diag
+                    log_event("overlay", "pipe_client_fail", stage=stage, err=err)
+                    _write_ov_diag(ov_pipe_fail_stage=stage, ov_pipe_fail_err=int(err))
+                except Exception:
+                    pass
             return False
-        return json.loads(raw.decode()).get("result") == "granted"
-    except Exception:
+        ok = json.loads(raw.decode()).get("result") == "granted"
+        if ok and now - _last_pipe_diag_ts >= 10.0:
+            _last_pipe_diag_ts = now
+            try:
+                from overlay import _write_ov_diag
+                _write_ov_diag(ov_pipe_fail_stage="", ov_pipe_fail_err=0,
+                               ov_pipe_ok_ts=time.time())
+            except Exception:
+                pass
+        return ok
+    except Exception as exc:
+        if time.monotonic() - _last_pipe_diag_ts >= 5.0:
+            _last_pipe_diag_ts = time.monotonic()
+            try:
+                from overlay import _write_ov_diag
+                _write_ov_diag(ov_pipe_fail_stage=f"report_exc:{type(exc).__name__}",
+                               ov_pipe_fail_err=0)
+            except Exception:
+                pass
         return False
+
+
+def _client_image_detail(kernel32, handle) -> tuple[str, int]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pid = wintypes.DWORD(0)
+        if not kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(pid)) or pid.value == 0:
+            return "", int(kernel32.GetLastError())
+        proc = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not proc:
+            return "", int(kernel32.GetLastError())
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if not kernel32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+                return "", int(kernel32.GetLastError())
+            return buf.value, 0
+        finally:
+            kernel32.CloseHandle(proc)
+    except Exception:
+        return "", -1
+
+
+def _is_overlay_image_path(img: str) -> bool:
+    if not img:
+        return False
+    import os as _os, sys as _sys
+    expected = _os.path.join(
+        _os.path.dirname(_os.path.abspath(_sys.executable)),
+        "AttentionTimeOverlay.exe")
+    return img.lower() == expected.lower()
 
 
 def _client_image(kernel32, handle) -> str:
