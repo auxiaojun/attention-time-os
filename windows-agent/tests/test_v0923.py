@@ -84,9 +84,23 @@ class FakeWin32:
             self.dxva_calls += 1
             return True
 
+        def get_monitor_info(hmon, mi_ptr):
+            i = int(hmon) - 0x1000
+            if not (0 <= i < len(self.rects)):
+                return False
+            x, y, w, h = self.rects[i]
+            mi = mi_ptr._obj
+            mi.rcMonitor.left, mi.rcMonitor.top = x, y
+            mi.rcMonitor.right, mi.rcMonitor.bottom = x + w, y + h
+            mi.rcWork.left, mi.rcWork.top = x, y
+            mi.rcWork.right, mi.rcWork.bottom = x + w, y + h - 40
+            mi.dwFlags = 1 if i == 0 else 0  # MONITORINFOF_PRIMARY
+            return True
+
         self.windll = types.SimpleNamespace(
             user32=types.SimpleNamespace(
-                EnumDisplayMonitors=FakeFunc(enum_display_monitors)),
+                EnumDisplayMonitors=FakeFunc(enum_display_monitors),
+                GetMonitorInfoW=FakeFunc(get_monitor_info)),
             kernel32=types.SimpleNamespace(
                 GetLastError=FakeFunc(lambda: 31)),
             dxva2=types.SimpleNamespace(
@@ -103,17 +117,20 @@ class FakeWin32Case(unittest.TestCase):
         self._saved_globals = (winapi._WIN_MONITOR_TYPES_READY,
                                winapi._WIN_RECT,
                                winapi._WIN_PHYSICAL_MONITOR,
-                               winapi._WIN_MONITOR_ENUM_PROC)
+                               winapi._WIN_MONITOR_ENUM_PROC,
+                               winapi._WIN_MONITOR_INFO)
         winapi._WIN_MONITOR_TYPES_READY = False
         winapi._WIN_RECT = None
         winapi._WIN_PHYSICAL_MONITOR = None
         winapi._WIN_MONITOR_ENUM_PROC = None
+        winapi._WIN_MONITOR_INFO = None
         self.sleeps = []
 
     def tearDown(self):
         (winapi._WIN_MONITOR_TYPES_READY, winapi._WIN_RECT,
          winapi._WIN_PHYSICAL_MONITOR,
-         winapi._WIN_MONITOR_ENUM_PROC) = self._saved_globals
+         winapi._WIN_MONITOR_ENUM_PROC,
+         winapi._WIN_MONITOR_INFO) = self._saved_globals
 
     def run_fake(self, fake, fn):
         with mock.patch.object(ctypes, "windll", fake.windll, create=True), \
@@ -153,6 +170,21 @@ class TestMonitorEnumTypes(FakeWin32Case):
         self.assertIn("luminance:ok", detail)
         self.assertEqual(rects, [(0, 0, 2560, 1440), (2560, 0, 1920, 1080)])
         self.assertEqual(count, 2)
+
+    def test_list_monitor_infos_work_and_primary(self):
+        # v0.9.30: rcWork (taskbar excluded) + primary flag via
+        # GetMonitorInfoW, module-level MONITORINFO type.
+        fake = FakeWin32(rects=((0, 0, 2560, 1440), (-1920, 0, 1920, 1080)))
+        infos = self.run_fake(fake, winapi.list_monitor_infos)
+        self.assertEqual(infos, [
+            {"monitor": (0, 0, 2560, 1440), "work": (0, 0, 2560, 1400),
+             "primary": True},
+            {"monitor": (-1920, 0, 1920, 1080),
+             "work": (-1920, 0, 1920, 1040), "primary": False},
+        ])
+        self.assertEqual(
+            winapi.monitor_layout_signature(infos),
+            winapi.monitor_layout_signature(list(reversed(infos))))
 
 
 class TestDdcModes(FakeWin32Case):
@@ -374,7 +406,7 @@ class TestDefaultsAndVersion(unittest.TestCase):
             self.assertEqual(f.read().count("    overlay.run()\n"), 1)
 
     def test_version_0923(self):
-        self.assertEqual(APP_VERSION, "0.9.28")
+        self.assertEqual(APP_VERSION, "0.9.30")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,9 @@ _WIN_MONITOR_TYPES_READY = False
 _WIN_RECT = None
 _WIN_PHYSICAL_MONITOR = None
 _WIN_MONITOR_ENUM_PROC = None
+_WIN_MONITOR_INFO = None
+
+MONITORINFOF_PRIMARY = 0x00000001
 
 
 def _ensure_monitor_win32():
@@ -43,7 +46,7 @@ def _ensure_monitor_win32():
     local classes will hit ArgumentError and silently return [].
     (v0.9.23: that pollution made ov_monitor_rects="[]" on the real laptop.)
     """
-    global _WIN_MONITOR_TYPES_READY, _WIN_RECT, _WIN_PHYSICAL_MONITOR, _WIN_MONITOR_ENUM_PROC
+    global _WIN_MONITOR_TYPES_READY, _WIN_RECT, _WIN_PHYSICAL_MONITOR, _WIN_MONITOR_ENUM_PROC, _WIN_MONITOR_INFO
     import ctypes
     from ctypes import wintypes
 
@@ -59,8 +62,15 @@ def _ensure_monitor_win32():
                         ("szPhysicalMonitorDescription",
                          wintypes.WCHAR * 128)]
 
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", RECT),
+                        ("rcWork", RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
         _WIN_RECT = RECT
         _WIN_PHYSICAL_MONITOR = PHYSICAL_MONITOR
+        _WIN_MONITOR_INFO = MONITORINFO
         # WINFUNCTYPE on Windows; CFUNCTYPE fallback only so Linux unit
         # tests can inject a fake windll and exercise this binding code.
         _functype = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
@@ -74,6 +84,9 @@ def _ensure_monitor_win32():
             _WIN_MONITOR_ENUM_PROC, wintypes.LPARAM]
         kernel32.GetLastError.restype = wintypes.DWORD
         kernel32.GetLastError.argtypes = []
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.GetMonitorInfoW.argtypes = [
+            wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
         _WIN_MONITOR_TYPES_READY = True
     return ctypes, wintypes, user32, kernel32
 
@@ -164,6 +177,58 @@ def list_monitor_rects() -> list[tuple[int, int, int, int]]:
         return [r for r in rects if r[2] > 0 and r[3] > 0]
     except Exception:
         return []
+
+
+def list_monitor_infos() -> list[dict]:
+    """[{monitor: (x,y,w,h), work: (x,y,w,h), primary: bool}] for
+    every attached monitor (v0.9.30). `work` is rcWork — the area
+    excluding the taskbar — which is where the countdown must sit;
+    positioning from rcMonitor could put it under a docked taskbar.
+    [] off Windows / on failure. Uses the module-level MONITORINFO
+    bound once by _ensure_monitor_win32() (never a local class —
+    see the v0.9.23 argtypes-pollution note there)."""
+    if os.name != "nt":
+        return []
+    try:
+        ct, _wt, user32, _k32 = _ensure_monitor_win32()
+        infos: list[dict] = []
+
+        def _cb(hmon, _hdc, _lprc, _lparam):
+            mi = _WIN_MONITOR_INFO()
+            mi.cbSize = ct.sizeof(_WIN_MONITOR_INFO)
+            if user32.GetMonitorInfoW(hmon, ct.byref(mi)):
+                m, w = mi.rcMonitor, mi.rcWork
+                mon = (int(m.left), int(m.top),
+                       int(m.right - m.left), int(m.bottom - m.top))
+                wrk = (int(w.left), int(w.top),
+                       int(w.right - w.left), int(w.bottom - w.top))
+                if mon[2] > 0 and mon[3] > 0 and wrk[2] > 0 and wrk[3] > 0:
+                    infos.append({
+                        "monitor": mon,
+                        "work": wrk,
+                        "primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
+                    })
+            return True
+
+        cb = _WIN_MONITOR_ENUM_PROC(_cb)
+        if not user32.EnumDisplayMonitors(None, None, cb, 0):
+            return []
+        return infos
+    except Exception:
+        return []
+
+
+def monitor_layout_signature(infos: list[dict] | None = None) -> tuple:
+    """Stable comparable signature for display topology / work-area
+    changes (v0.9.30): order-independent; any monitor rect, work
+    rect or primary-flag change changes the signature. The overlay
+    host polls this and rebuilds the countdown windows on change
+    (hotplug / lid / USB-C dock / taskbar move)."""
+    items = list_monitor_infos() if infos is None else infos
+    return tuple(sorted(
+        (tuple(i["monitor"]), tuple(i["work"]), bool(i["primary"]))
+        for i in items
+    ))
 
 
 def register_safe_boot(service_name: str) -> bool:

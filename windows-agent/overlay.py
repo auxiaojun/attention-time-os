@@ -109,13 +109,20 @@ from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
 from version import APP_VERSION
-from winapi import (list_monitor_rects, set_monitors_power_ddc,
+from winapi import (list_monitor_infos, list_monitor_rects,
+                    monitor_layout_signature, set_monitors_power_ddc,
                     set_monitors_power_ddc_detail)
 
 # WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
 WM_POWERBROADCAST = 0x0218
 PBT_POWERSETTINGCHANGE = 0x8013
 DEVICE_NOTIFY_WINDOW_HANDLE = 0
+# Display topology changes (v0.9.30): hotplug / lid / dock / taskbar
+# work-area moves must rebuild the countdown windows, or they stay
+# sized/positioned for the old layout and get clipped.
+WM_DISPLAYCHANGE = 0x007E
+WM_SETTINGCHANGE = 0x001A
+SPI_SETWORKAREA = 0x002F
 
 
 def format_lockout_message(remaining_seconds: int) -> str:
@@ -185,6 +192,11 @@ class DisplayPowerWatcher:
         self._ddc_off_succeeded = False
         self.on_display_resume = None
         self.on_hold_timeout = None
+        # v0.9.30: called (from the watcher thread) with a reason
+        # string on WM_DISPLAYCHANGE / work-area change / display
+        # wake. The callback must only set flags (request_rebuild);
+        # never touch Tk from the watcher thread.
+        self.on_display_change = None
 
     # How often the report file is rewritten with the last known state
     # + idle time. Must stay well under the service's 10 s staleness
@@ -611,6 +623,11 @@ class DisplayPowerWatcher:
             self.hold_awake(False)
             if self._is_foreground_session():
                 self._nudge_cursor()
+            # v0.9.30: display wake can come with a changed layout
+            # (lid/dock) — ask for a debounced countdown rebuild.
+            cb = getattr(self, "on_display_change", None)
+            if cb:
+                cb("display_wake")
 
     def _run(self) -> None:
         try:
@@ -682,6 +699,16 @@ class DisplayPowerWatcher:
                         watcher._on_setting(raw[:16], raw[20:24])
                     except Exception:
                         pass
+                elif msg == WM_DISPLAYCHANGE:
+                    # Only set the rebuild flag via callback — never
+                    # touch Tk on this watcher thread (v0.9.30).
+                    cb = getattr(watcher, "on_display_change", None)
+                    if cb:
+                        cb("wm_displaychange")
+                elif msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA:
+                    cb = getattr(watcher, "on_display_change", None)
+                    if cb:
+                        cb("wm_workarea")
                 return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
             self._wndproc = WndProcType(wndproc)
@@ -691,9 +718,16 @@ class DisplayPowerWatcher:
                            None, None, "AttentionTimeOSPowerWatcher")
             if not user32.RegisterClassW(ctypes.byref(wc)):
                 log_event('overlay','watcher_register_class_fail'); return
+            # Top-level hidden window, NOT message-only (HWND_MESSAGE
+            # = -3): message-only windows receive no broadcast
+            # messages, so WM_DISPLAYCHANGE / WM_SETTINGCHANGE would
+            # never arrive (v0.9.30). Style 0 = never shown; the
+            # explicitly-registered power notification works either
+            # way. The 1 s layout-signature poll in overlay_host is
+            # the backstop if a broadcast is still missed.
             hwnd = user32.CreateWindowExW(
                 0, "AttentionTimeOSPowerWatcher", None, 0,
-                0, 0, 0, 0, wintypes.HWND(-3), None, hinstance, None)
+                0, 0, 0, 0, None, None, hinstance, None)
             if not hwnd:
                 log_event('overlay','watcher_create_window_fail'); return
             self._hwnd = hwnd
@@ -721,31 +755,125 @@ def start_display_power_watcher(report_path: str) -> DisplayPowerWatcher | None:
     return watcher if watcher.start() else None
 
 
+def countdown_position(rect, width: int, height: int):
+    """Top-left for the countdown box: right-middle of `rect`
+    (x, y, mw, mh), 16 px from the right edge, clamped fully inside
+    the monitor so no part of the box is ever off-screen."""
+    x, y, mw, mh = rect
+    px = x + mw - width - 16
+    py = y + mh // 2 - height // 2
+    px = max(x, min(px, x + mw - width))
+    py = max(y, min(py, y + mh - height))
+    return px, py
+
+
+def _countdown_text(unknown: bool, remaining: int,
+                    paused: bool, parent_mode: bool) -> str:
+    """Countdown label text for a state (v0.9.30, pure/testable).
+    Rebuilt windows are filled with the CURRENT text immediately —
+    never flash back to "剩余 --:--" after a hotplug rebuild."""
+    if unknown:
+        return "剩余 --:--"
+    if parent_mode:
+        return f"家长模式 {format_remaining(remaining)}"
+    if paused:
+        return f"已暂停 {format_remaining(remaining)}"
+    return f"剩余 {format_remaining(remaining)}"
+
+
 class CountdownOverlay:
     def __init__(self, on_screen_off, on_parent_mode_request):
         self.root = tk.Tk()
         self.root.title("Attention Time")
-        # One countdown window per monitor: display arrangement is
-        # per-user, and positioning from the primary screen alone put
-        # the box on the dark laptop panel in Charlie's account after
-        # a reboot (2026-12-23) while it showed fine in the parent's.
-        rects = list_monitor_rects()
+        # v0.9.30: root is ALWAYS withdrawn — it is only the event
+        # loop / message host. Every monitor (incl. a single offset
+        # one) gets its own Toplevel, so single<->dual transitions
+        # can destroy/rebuild uniformly and never strand the box on
+        # an un-destroyable root or a discarded (0,0) offset.
+        self.root.withdraw()
+        self._on_screen_off = on_screen_off
+        self._on_parent_mode_request = on_parent_mode_request
         self._labels = []
         self.version_label = None
-        if len(rects) <= 1:
-            windows = [self.root]
+        self.label = None
+        self._countdown_windows = []  # [(Toplevel, work_rect), ...]
+        self._countdown_sig = None
+        self._rebuild_lock = threading.Lock()
+        self._rebuild_pending = False
+        self._rebuild_due_at = 0.0
+        self._rebuild_reason = ""
+        self._rebuild_count = 0
+        self._remaining = 0
+        self._paused = False
+        self._parent_mode = False
+        self._unknown = True  # no status report yet: show "--:--", never
+        # a stale number presented as current (see overlay_host).
+        self._lock = None  # the live LockScreen, if one is shown
+        self._stop = threading.Event()
+        self.rebuild_countdown_windows(reason="init")
+
+    # --- Countdown rebuild on display-layout change (v0.9.30) -------
+    # Tk 8.6 does not handle WM_DPICHANGED and tk scaling is global
+    # to the interpreter, so a window created for one layout gets
+    # clipped/misplaced after hotplug, lid, dock or wake. Fix: never
+    # lock WxH into geometry (only +x+y, Tk auto-sizes), position in
+    # rcWork, and rebuild (debounced) on any layout change.
+
+    def request_rebuild(self, reason: str, debounce_s: float = 0.8) -> None:
+        """Thread-safe: only sets flags. Safe from the watcher
+        thread; the Tk main thread consumes via
+        process_pending_rebuild(). Debounce merges the 2-4 messages
+        Windows fires during a USB-C hotplug into one rebuild."""
+        with self._rebuild_lock:
+            self._rebuild_pending = True
+            self._rebuild_reason = str(reason)
+            self._rebuild_due_at = time.monotonic() + debounce_s
+
+    def process_pending_rebuild(self) -> bool:
+        """Tk main thread only (called from overlay_host poll)."""
+        with self._rebuild_lock:
+            if not self._rebuild_pending:
+                return False
+            if time.monotonic() < self._rebuild_due_at:
+                return False
+            self._rebuild_pending = False
+            reason = self._rebuild_reason
+        if self.rebuild_countdown_windows(reason=reason):
+            return True
+        # Transient empty monitor list: keep old windows, retry in 1 s.
+        with self._rebuild_lock:
+            self._rebuild_pending = True
+            self._rebuild_reason = reason
+            self._rebuild_due_at = time.monotonic() + 1.0
+        return False
+
+    def rebuild_countdown_windows(self, reason: str = "manual") -> bool:
+        """(Re)create one countdown Toplevel per monitor work area.
+        Returns False (keeping existing windows) when the monitor
+        list is transiently empty mid-hotplug; first startup with an
+        empty list falls back to the primary screen size."""
+        infos = list_monitor_infos()
+        if not infos:
+            if self._countdown_windows:
+                return False
             sw, sh = (self.root.winfo_screenwidth(),
                       self.root.winfo_screenheight())
-            positions = [(sw - 300 - 16, sh // 2 - 42)]
-        else:
-            self.root.withdraw()
-            windows = []
-            positions = []
-            for (x, y, mw, mh) in rects:
-                win = tk.Toplevel(self.root)
-                windows.append(win)
-                positions.append((x + mw - 300 - 16, y + mh // 2 - 42))
-        for win, (px, py) in zip(windows, positions):
+            infos = [{"monitor": (0, 0, sw, sh), "work": (0, 0, sw, sh),
+                      "primary": True}]
+        for win, _work in self._countdown_windows:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        self._countdown_windows = []
+        self._labels = []
+        self.version_label = None
+        text = _countdown_text(self._unknown, self._remaining,
+                               self._paused, self._parent_mode)
+        for info in infos:
+            work = tuple(info["work"])
+            win = tk.Toplevel(self.root)
+            win.withdraw()  # show only after positioning (no flash)
             # NOT topmost (user 2026-12-23): the countdown sits below
             # normal windows — opening Chrome covers it, closing
             # Chrome reveals it again on the desktop.
@@ -753,35 +881,77 @@ class CountdownOverlay:
             win.overrideredirect(True)  # no title bar / close button
             win.protocol("WM_DELETE_WINDOW", lambda: None)  # no Alt+F4
             win.configure(bg="#1f2937")
-            win.geometry(f"300x84{px:+d}{py:+d}")  # wide enough for 家长模式 text
-            label = tk.Label(win, text="剩余 --:--", fg="white",
-                             bg="#1f2937", font=("Segoe UI", 16, "bold"))
+            container = tk.Frame(win, bg="#1f2937", padx=14, pady=8)
+            container.pack()
+            # Character width (scales with font/DPI), centred: text
+            # changes 剩余 42:15 -> 家长模式 1:35:14 must not jitter
+            # or push the box past the work-area edge.
+            label = tk.Label(container, text=text, fg="white",
+                             bg="#1f2937", font=("Segoe UI", 16, "bold"),
+                             width=14, anchor="center")
             label.pack(pady=(6, 0))
             self._labels.append(label)
             # Version, visible without opening any settings
             # (2026-12-06 rule: every build must be identifiable).
-            version_label = tk.Label(win, text=f"v{APP_VERSION}",
+            version_label = tk.Label(container, text=f"v{APP_VERSION}",
                                      fg="#9ca3af", bg="#1f2937",
                                      font=("Segoe UI", 8))
             version_label.pack()
             if self.version_label is None:
                 self.version_label = version_label
-            btn_row = tk.Frame(win, bg="#1f2937")
-            btn_row.pack()
-            tk.Button(btn_row, text="熄屏听", command=on_screen_off,
+            btn_row = tk.Frame(container, bg="#1f2937")
+            btn_row.pack(pady=(2, 6))
+            tk.Button(btn_row, text="熄屏听",
+                      command=self._on_screen_off,
                       bg="#374151", fg="white",
                       font=("Segoe UI", 9)).pack(side="left", padx=4)
             tk.Button(btn_row, text="家长",
-                      command=on_parent_mode_request,
+                      command=self._on_parent_mode_request,
                       bg="#374151", fg="white",
                       font=("Segoe UI", 9)).pack(side="left", padx=4)
-        self.label = self._labels[0]
-        self._remaining = 0
-        self._paused = False
-        self._unknown = True  # no status report yet: show "--:--", never
-        # a stale number presented as current (see overlay_host).
-        self._lock = None  # the live LockScreen, if one is shown
-        self._stop = threading.Event()
+            # Requested size ONLY to compute the clamped position —
+            # never locked into geometry. Passing WxH froze the box
+            # at the creating monitor's DPI/text and clipped the
+            # version + buttons after a layout change (v0.9.28/29
+            # real-machine photos). Only +x+y: Tk auto-sizes.
+            win.update_idletasks()
+            try:
+                req_w = int(win.winfo_reqwidth())
+                req_h = int(win.winfo_reqheight())
+            except (TypeError, ValueError):
+                req_w, req_h = 300, 120
+            px, py = countdown_position(work, req_w, req_h)
+            win.geometry(f"{px:+d}{py:+d}")
+            win.deiconify()
+            self._countdown_windows.append((win, work))
+        self.label = self._labels[0] if self._labels else None
+        self._countdown_sig = monitor_layout_signature(infos)
+        self._rebuild_count += 1
+        try:
+            _write_ov_diag(
+                ov_dpi_mode=1,
+                ov_monitor_infos=str(infos)[:500],
+                ov_countdown_geoms=str([
+                    (w.winfo_x(), w.winfo_y(), w.winfo_width(),
+                     w.winfo_height(), w.winfo_reqwidth(),
+                     w.winfo_reqheight())
+                    for w, _ in self._countdown_windows])[:400],
+                ov_last_rebuild_reason=str(reason),
+                ov_rebuild_count=self._rebuild_count,
+            )
+        except Exception:
+            pass
+        return True
+
+    def _primary_work_rect(self):
+        infos = list_monitor_infos()
+        for info in infos:
+            if info.get("primary"):
+                return tuple(info["work"])
+        if infos:
+            return tuple(infos[0]["work"])
+        return (0, 0, self.root.winfo_screenwidth(),
+                self.root.winfo_screenheight())
 
     def _render(self) -> None:
         """Refresh the countdown label from the last known state.
@@ -791,19 +961,33 @@ class CountdownOverlay:
         parent can see what is held. While unknown (no fresh status
         report from the service) it shows "剩余 --:--" — a placeholder,
         never a stale countdown presented as current. Runs on the Tk
-        thread via after().
+        thread via after(). After a text change, any window that now
+        overflows its work area is re-clamped (position only).
         """
-        if self._unknown:
-            text = "剩余 --:--"
-        elif getattr(self, "_parent_mode", False):
-            text = f"家长模式 {format_remaining(self._remaining)}"
-        elif self._paused:
-            text = f"已暂停 {format_remaining(self._remaining)}"
-        else:
-            text = f"剩余 {format_remaining(self._remaining)}"
+        text = _countdown_text(self._unknown, self._remaining,
+                               self._paused,
+                               getattr(self, "_parent_mode", False))
         labels = list(self._labels)
-        self.root.after(0, lambda: [lb.config(text=text)
-                                    for lb in labels])
+        windows = list(getattr(self, "_countdown_windows", []))
+
+        def _apply():
+            for lb in labels:
+                lb.config(text=text)
+            for win, work in windows:
+                try:
+                    wx, wy, ww, wh = work
+                    x, y = int(win.winfo_x()), int(win.winfo_y())
+                    w, h = int(win.winfo_width()), int(win.winfo_height())
+                    if x + w > wx + ww or y + h > wy + wh \
+                            or x < wx or y < wy:
+                        req_w = int(win.winfo_reqwidth())
+                        req_h = int(win.winfo_reqheight())
+                        px, py = countdown_position(work, req_w, req_h)
+                        win.geometry(f"{px:+d}{py:+d}")
+                except Exception:
+                    pass
+
+        self.root.after(0, _apply)
 
     def set_remaining(self, seconds: int, paused: bool = False,
                       parent_mode: bool = False) -> None:
@@ -1011,6 +1195,12 @@ class CountdownOverlay:
                 callback()
             except Exception:
                 pass
+        # v0.9.30: black-cover wake is a layout-change suspect —
+        # debounced countdown rebuild covers any misplacement.
+        try:
+            self.request_rebuild("cover_dismiss")
+        except Exception:
+            pass
 
     def show_lock(self, on_pin, lockout_status=None,
                   rest_status=None, on_rest_unlock=None,
@@ -1056,30 +1246,59 @@ class CountdownOverlay:
 
     def show_rest_reminder(self, minutes: int) -> None:
         """Bottom-right clear reminder: forced rest in X minutes
-        (20/10/1, user spec 2026-12-26). Auto-dismiss 30 s."""
+        (20/10/1, user spec 2026-12-26). Auto-dismiss 30 s.
+        v0.9.30: no fixed WxH — auto-size, position only, inside
+        the primary monitor work area."""
         top = tk.Toplevel(self.root)
+        top.withdraw()
         top.title("休息提醒")
         top.attributes("-topmost", True)
         top.configure(bg="#7c2d12")
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        top.geometry(f"360x110+{sw - 380}+{sh - 190}")
-        tk.Label(top, text=f"离强制休息还有 {minutes} 分钟",
+        frame = tk.Frame(top, bg="#7c2d12", padx=18, pady=12)
+        frame.pack()
+        tk.Label(frame, text=f"离强制休息还有 {minutes} 分钟",
                  fg="white", bg="#7c2d12",
-                 font=("Segoe UI", 17, "bold")).pack(pady=(16, 4))
-        tk.Label(top, text="请合理安排进度，休息 10 分钟后可解锁继续",
+                 font=("Segoe UI", 17, "bold")).pack(pady=(4, 4))
+        tk.Label(frame, text="请合理安排进度，休息 15 分钟后可解锁继续",
                  fg="#fed7aa", bg="#7c2d12",
                  font=("Segoe UI", 11)).pack()
+        top.update_idletasks()
+        try:
+            req_w = int(top.winfo_reqwidth())
+            req_h = int(top.winfo_reqheight())
+        except (TypeError, ValueError):
+            req_w, req_h = 360, 110
+        wx, wy, ww, wh = self._primary_work_rect()
+        px = max(wx, wx + ww - req_w - 20)
+        py = max(wy, wy + wh - req_h - 20)
+        top.geometry(f"{px:+d}{py:+d}")
+        top.deiconify()
         top.after(30000, top.destroy)
 
     def warn(self, seconds: int) -> None:
+        """Expiry warning, centred in the primary work area.
+        v0.9.30: no fixed WxH — auto-size, position only."""
         top = tk.Toplevel(self.root)
+        top.withdraw()
         top.title("时间提醒")
         top.attributes("-topmost", True)
-        top.geometry("320x120+{}+{}".format(
-            (self.root.winfo_screenwidth() - 320) // 2,
-            (self.root.winfo_screenheight() - 120) // 2))
-        tk.Label(top, text=f"还剩 {seconds // 60} 分钟", font=("Segoe UI", 16, "bold")).pack(pady=16)
-        tk.Label(top, text="时间用完后电脑会自动锁屏", font=("Segoe UI", 10)).pack()
+        frame = tk.Frame(top, padx=18, pady=12)
+        frame.pack()
+        tk.Label(frame, text=f"还剩 {seconds // 60} 分钟",
+                 font=("Segoe UI", 16, "bold")).pack(pady=(4, 8))
+        tk.Label(frame, text="时间用完后电脑会自动锁屏",
+                 font=("Segoe UI", 10)).pack()
+        top.update_idletasks()
+        try:
+            req_w = int(top.winfo_reqwidth())
+            req_h = int(top.winfo_reqheight())
+        except (TypeError, ValueError):
+            req_w, req_h = 320, 120
+        wx, wy, ww, wh = self._primary_work_rect()
+        px = max(wx, wx + (ww - req_w) // 2)
+        py = max(wy, wy + (wh - req_h) // 2)
+        top.geometry(f"{px:+d}{py:+d}")
+        top.deiconify()
         top.after(15000, top.destroy)  # auto-dismiss after 15 s
 
     def run(self) -> None:

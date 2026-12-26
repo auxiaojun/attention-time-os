@@ -197,6 +197,17 @@ def poll_once(overlay, *, status_path, lock_path, now_mono_ms,
                                     now_mono_ms=now_mono_ms)
         except Exception:
             pass
+    # Display-layout backstop (v0.9.30): hotplug/lid/dock/taskbar
+    # changes that no broadcast caught still rebuild the countdown
+    # (debounced in request_rebuild; consumed on the Tk thread).
+    try:
+        from winapi import monitor_layout_signature
+        _layout_sig = monitor_layout_signature()
+        if _layout_sig and getattr(overlay, "_countdown_sig", None) != _layout_sig:
+            if hasattr(overlay, "request_rebuild"):
+                overlay.request_rebuild("layout_sig")
+    except Exception:
+        pass
     try:
         import threading as _th
         if watcher is None or watcher._is_foreground_session():
@@ -278,12 +289,19 @@ def main() -> int:
         return 1
     if not _acquire_single_instance():
         return 0  # another overlay already runs in this session
-    # DPI awareness BEFORE any window: without it Windows virtualizes
-    # coordinates on scaled displays and the countdown lands mid-screen
-    # instead of bottom-right (live photo 2026-12-24).
+    # DPI awareness BEFORE any window (v0.9.30): SYSTEM DPI aware
+    # (1), not per-monitor (2). Tk 8.6 ignores WM_DPICHANGED and
+    # tk scaling is interpreter-global, so with (2) a countdown
+    # created on one monitor was clipped ("字大框小", buttons gone)
+    # on the other when the two scalings differed. With (1) DWM
+    # scales the whole window uniformly — clipping is impossible —
+    # and EnumDisplayMonitors coordinates are virtualized into the
+    # same space Tk uses. Slight bitmap stretch on the secondary
+    # monitor is the accepted trade. (No PerMonitorV2 manifest is
+    # injected by the PyInstaller build — checked build-windows.yml.)
     try:
         import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -320,6 +338,10 @@ def main() -> int:
         watcher.restore_persisted_power_state()
         watcher.on_display_resume = None
         watcher.on_hold_timeout = lambda: setattr(overlay, "_resume_dismiss", True)
+        # v0.9.30: WM_DISPLAYCHANGE / work-area / display-wake ->
+        # debounced countdown rebuild (flag only, watcher thread).
+        watcher.on_display_change = (
+            lambda reason: overlay.request_rebuild(reason))
 
     _last_poll_diag = [0.0]
 
@@ -347,6 +369,9 @@ def main() -> int:
         poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,
                   lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms(),
                   watcher=watcher)
+        # Consume debounced countdown rebuilds on the Tk thread.
+        if hasattr(overlay, "process_pending_rebuild"):
+            overlay.process_pending_rebuild()
         overlay.root.after(1000, poll)
 
     overlay.root.after(200, wake_poll)
