@@ -545,7 +545,7 @@ class Agent:
             display_on = (not _locked_ws) and bool(
                 getattr(self, "_pipe_display_on", True))
         else:
-            display_on = not _locked_ws
+            display_on = (not _locked_ws) and bool(self.api.display_on())
         charlie = self.is_charlie()
         prev_remaining = self.state.remaining  # before this tick's spend
         # Paused (parent pressed Pause in the panel): metering stops, the
