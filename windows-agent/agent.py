@@ -854,8 +854,11 @@ class Agent:
                 try:
                     import json as _j, os as _o
                     _p=_o.path.join(_o.environ.get("ProgramData",r"C:\ProgramData"),"AttentionTimeOS","ov_diag.json")
-                    for _k,_v in _j.load(open(_p)).items():
-                        if _k.startswith(("ov_","file_")): setattr(self,"_"+_k,_v)
+                    with open(_p,"r",encoding="utf-8") as _f:
+                        _ov_raw=_j.load(_f)
+                    if isinstance(_ov_raw,dict):
+                        for _k,_v in _ov_raw.items():
+                            if _k.startswith(("ov_","file_")): setattr(self,"_"+_k,_v)
                 except Exception: pass
                 diag.update({
                     "is_charlie": self.is_charlie(),
@@ -892,6 +895,15 @@ class Agent:
                     "ov_bri_restore_rc": getattr(self, "_ov_bri_restore_rc", -1),
                     "ov_bri_restore_err": getattr(self, "_ov_bri_restore_err", ""),
                     "ov_monitor_rects": getattr(self, "_ov_monitor_rects", ""),
+                    "ov_dpi_mode": getattr(self, "_ov_dpi_mode", -1),
+                    "ov_dpi_hr": getattr(self, "_ov_dpi_hr", ""),
+                    "ov_dpi_actual": getattr(self, "_ov_dpi_actual", -1),
+                    "ov_monitor_infos": getattr(self, "_ov_monitor_infos", ""),
+                    "ov_monitor_err": getattr(self, "_ov_monitor_err", ""),
+                    "ov_countdown_geoms": getattr(self, "_ov_countdown_geoms", ""),
+                    "ov_rebuild_count": getattr(self, "_ov_rebuild_count", 0),
+                    "ov_last_rebuild_reason": getattr(self, "_ov_last_rebuild_reason", ""),
+                    "ov_placement_err": getattr(self, "_ov_placement_err", ""),
                     "ov_cover_shown": bool(getattr(self, "_ov_cover_shown", False)),
                     "ov_wake_armed": bool(getattr(self, "_ov_wake_armed", False)),
                     "ov_pipe_fail_stage": getattr(self, "_ov_pipe_fail_stage", ""),

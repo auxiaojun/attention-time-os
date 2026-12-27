@@ -299,14 +299,32 @@ def main() -> int:
     # same space Tk uses. Slight bitmap stretch on the secondary
     # monitor is the accepted trade. (No PerMonitorV2 manifest is
     # injected by the PyInstaller build — checked build-windows.yml.)
+    # v0.9.31: SetProcessDpiAwareness returns HRESULT, never raises —
+    # a manifest/compat override returns E_ACCESSDENIED silently and
+    # coordinates then live in a different space than Tk (countdown
+    # landed mid-Dell). Record hr + readback actual into diag.
+    _dpi_hr = "none"
     try:
         import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
+        _hr = ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        _dpi_hr = f"0x{_hr & 0xFFFFFFFF:08x}"
+    except Exception as _exc:
+        _dpi_hr = f"exc:{type(_exc).__name__}"
         try:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+    try:
+        from winapi import get_process_dpi_awareness_actual
+        _dpi_actual = get_process_dpi_awareness_actual()
+    except Exception:
+        _dpi_actual = -1
+    try:
+        from overlay import _write_ov_diag
+        _write_ov_diag(ov_dpi_mode=1, ov_dpi_hr=_dpi_hr,
+                       ov_dpi_actual=_dpi_actual)
+    except Exception:
+        pass
     api = WinApi()
     # The display-power watcher is what makes 熄屏听 actually pause
     # metering: it reports GUID_CONSOLE_DISPLAY_STATE changes to the

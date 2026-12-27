@@ -179,18 +179,19 @@ def list_monitor_rects() -> list[tuple[int, int, int, int]]:
         return []
 
 
-def list_monitor_infos() -> list[dict]:
-    """[{monitor: (x,y,w,h), work: (x,y,w,h), primary: bool}] for
-    every attached monitor (v0.9.30). `work` is rcWork — the area
-    excluding the taskbar — which is where the countdown must sit;
-    positioning from rcMonitor could put it under a docked taskbar.
-    [] off Windows / on failure. Uses the module-level MONITORINFO
-    bound once by _ensure_monitor_win32() (never a local class —
-    see the v0.9.23 argtypes-pollution note there)."""
+def list_monitor_infos_detail() -> tuple[list[dict], str]:
+    """(infos, err) — list_monitor_infos with the failure reason
+    (v0.9.32). err is "" on success; "non_nt" off Windows;
+    "enum_fail:{GetLastError}" when EnumDisplayMonitors fails;
+    "zero_monitors" when enumeration succeeds but yields no usable
+    monitor (GetMonitorInfoW failing for every HMONITOR lands here
+    too); "exc:{type}:{msg}" on exception. The overlay reports err
+    as ov_monitor_err so an empty list is never silently swallowed
+    (v0.9.30 fell back to winfo_screenwidth with no trace)."""
     if os.name != "nt":
-        return []
+        return [], "non_nt"
     try:
-        ct, _wt, user32, _k32 = _ensure_monitor_win32()
+        ct, _wt, user32, k32 = _ensure_monitor_win32()
         infos: list[dict] = []
 
         def _cb(hmon, _hdc, _lprc, _lparam):
@@ -212,10 +213,40 @@ def list_monitor_infos() -> list[dict]:
 
         cb = _WIN_MONITOR_ENUM_PROC(_cb)
         if not user32.EnumDisplayMonitors(None, None, cb, 0):
-            return []
-        return infos
-    except Exception:
-        return []
+            return [], f"enum_fail:{int(k32.GetLastError())}"
+        if not infos:
+            return [], "zero_monitors"
+        return infos, ""
+    except Exception as exc:
+        return [], f"exc:{type(exc).__name__}:{str(exc)[:80]}"
+
+
+def list_monitor_infos() -> list[dict]:
+    """[{monitor: (x,y,w,h), work: (x,y,w,h), primary: bool}] for
+    every attached monitor (v0.9.30). `work` is rcWork — the area
+    excluding the taskbar — which is where the countdown must sit;
+    positioning from rcMonitor could put it under a docked taskbar.
+    [] off Windows / on failure. Uses the module-level MONITORINFO
+    bound once by _ensure_monitor_win32() (never a local class —
+    see the v0.9.23 argtypes-pollution note there). Callers that
+    need the failure reason use list_monitor_infos_detail()."""
+    return list_monitor_infos_detail()[0]
+
+
+def countdown_position_rect(rect, width: int, height: int,
+                            margin_px: int = 16) -> tuple[int, int]:
+    """Top-left for a width x height box at the right-middle of
+    `rect` (x, y, w, h), margin_px from the right edge, clamped
+    fully inside (v0.9.32; pure, negative coords fine). Single
+    source for place_tk_window_right_middle so the Win32 placement
+    and any fallback compute the identical target."""
+    wx, wy, ww, wh = (int(v) for v in rect)
+    width, height = int(width), int(height)
+    px = wx + ww - width - int(margin_px)
+    py = wy + (wh - height) // 2
+    px = max(wx, min(px, wx + ww - width))
+    py = max(wy, min(py, wy + wh - height))
+    return int(px), int(py)
 
 
 def monitor_layout_signature(infos: list[dict] | None = None) -> tuple:
@@ -229,6 +260,89 @@ def monitor_layout_signature(infos: list[dict] | None = None) -> tuple:
         (tuple(i["monitor"]), tuple(i["work"]), bool(i["primary"]))
         for i in items
     ))
+
+
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+GA_ROOT = 2
+
+
+def get_process_dpi_awareness_actual() -> int:
+    """Actual PROCESS_DPI_AWARENESS: 0=unaware,1=system,2=per_monitor,
+    -1=unknown/off Windows (v0.9.31). SetProcessDpiAwareness returns
+    HRESULT (no exception): a manifest/compat override yields
+    E_ACCESSDENIED and the requested mode silently never applies —
+    only this readback proves what is really in effect."""
+    if os.name != "nt":
+        return -1
+    try:
+        import ctypes
+        val = ctypes.c_int(-1)
+        hr = int(ctypes.windll.shcore.GetProcessDpiAwareness(
+            None, ctypes.byref(val)))
+        return int(val.value) if hr == 0 else -1
+    except Exception:
+        return -1
+
+
+def place_tk_window_right_middle(win, work_rect, margin_px: int = 16):
+    """Place realized Tk toplevel at right-middle of work_rect via
+    Win32 GetWindowRect+SetWindowPos (v0.9.31): coordinates and size
+    share the exact Win32 space (negative X included), unlike Tk
+    geometry("+x+y") whose -X means distance from primary right edge
+    and which withdraw-state overrideredirect windows often ignore.
+    <=2px already-correct -> skip move (no flicker). Returns
+    (ok, info dict with target/actual/moved or err)."""
+    if os.name != "nt":
+        return False, {"err": "non_nt"}
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        _ensure_monitor_win32()
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_WIN_RECT)]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        hwnd = None
+        try:
+            frame_hex = win.wm_frame()
+            if frame_hex and int(frame_hex, 16):
+                hwnd = wintypes.HWND(int(frame_hex, 16))
+        except Exception:
+            hwnd = None
+        if not hwnd:
+            hwnd = user32.GetAncestor(wintypes.HWND(win.winfo_id()), GA_ROOT)
+        if not hwnd:
+            return False, {"err": "no_hwnd"}
+        r = _WIN_RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return False, {"err": f"get_rect:{kernel32.GetLastError()}"}
+        w = int(r.right - r.left); h = int(r.bottom - r.top)
+        if w <= 0 or h <= 0:
+            return False, {"err": f"bad_size:{w}x{h}"}
+        px, py = countdown_position_rect(work_rect, w, h, margin_px)
+        if abs(int(r.left) - px) <= 2 and abs(int(r.top) - py) <= 2:
+            return True, {"target": (px, py),
+                          "actual": (int(r.left), int(r.top), w, h),
+                          "moved": False}
+        if not user32.SetWindowPos(hwnd, None, px, py, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE):
+            return False, {"err": f"swp:{kernel32.GetLastError()}"}
+        r2 = _WIN_RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r2))
+        return True, {"target": (px, py),
+                      "actual": (int(r2.left), int(r2.top),
+                                 int(r2.right - r2.left),
+                                 int(r2.bottom - r2.top)),
+                      "moved": True}
+    except Exception as exc:
+        return False, {"err": f"exc:{type(exc).__name__}:{str(exc)[:80]}"}
 
 
 def register_safe_boot(service_name: str) -> bool:

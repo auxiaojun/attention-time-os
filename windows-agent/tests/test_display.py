@@ -188,7 +188,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             if "text" in kwargs:
                 texts.append(kwargs["text"])
         self.assertIn(f"v{APP_VERSION}", texts)
-        self.assertEqual(APP_VERSION, "0.9.30")
+        self.assertEqual(APP_VERSION, "0.9.32")
         self.assertIsNotNone(ov.version_label)
 
     def test_countdown_on_every_monitor(self):
@@ -205,14 +205,14 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
              "work": (1920, 0, 2560, 1400), "primary": False},
         ]
         with mock.patch.object(overlay, "tk", tk_mock), \
-                mock.patch.object(overlay, "list_monitor_infos",
-                                  return_value=infos):
+                mock.patch.object(overlay, "list_monitor_infos_detail",
+                                  return_value=(infos, "")):
             ov = overlay.CountdownOverlay(lambda: None, lambda: None)
         self.assertEqual(tk_mock.Toplevel.call_count, 2)
         self.assertEqual(len(ov._labels), 2)
         geoms = [c.args[0] for c in
                  tk_mock.Toplevel.return_value.geometry.call_args_list]
-        # v0.9.30: position only (+x+y, no WxH), right-middle of rcWork
+        # v0.9.31: position only (+x+y, no WxH), right-middle of rcWork
         self.assertIn("+1604+460", geoms)   # monitor 1 work area
         self.assertIn("+4164+640", geoms)   # monitor 2 work area
         self.assertTrue(all("x" not in g[1:] for g in geoms))
@@ -244,7 +244,7 @@ class TestOverlayVersionAndLockout(unittest.TestCase):
             self.assertTrue(any("输错太多次" in t for t in config_texts))
             texts = [c.kwargs.get("text", "")
                      for c in tk_mock.Label.call_args_list]
-            self.assertTrue(any("v0.9.30" in t for t in texts))
+            self.assertTrue(any("v0.9.32" in t for t in texts))
 
     def test_format_lockout_message(self):
         from overlay import format_lockout_message

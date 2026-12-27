@@ -172,7 +172,7 @@ class TestMonitorEnumTypes(FakeWin32Case):
         self.assertEqual(count, 2)
 
     def test_list_monitor_infos_work_and_primary(self):
-        # v0.9.30: rcWork (taskbar excluded) + primary flag via
+        # v0.9.31: rcWork (taskbar excluded) + primary flag via
         # GetMonitorInfoW, module-level MONITORINFO type.
         fake = FakeWin32(rects=((0, 0, 2560, 1440), (-1920, 0, 1920, 1080)))
         infos = self.run_fake(fake, winapi.list_monitor_infos)
@@ -406,7 +406,7 @@ class TestDefaultsAndVersion(unittest.TestCase):
             self.assertEqual(f.read().count("    overlay.run()\n"), 1)
 
     def test_version_0923(self):
-        self.assertEqual(APP_VERSION, "0.9.30")
+        self.assertEqual(APP_VERSION, "0.9.32")
 
 
 if __name__ == "__main__":

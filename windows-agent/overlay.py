@@ -109,8 +109,9 @@ from display_state import (CONSOLE_DISPLAY_STATE_GUID_BYTES,
                            monotonic_ms, parse_console_display_state,
                            write_display_state)
 from version import APP_VERSION
-from winapi import (list_monitor_infos, list_monitor_rects,
-                    monitor_layout_signature, set_monitors_power_ddc,
+from winapi import (list_monitor_infos, list_monitor_infos_detail,
+                    list_monitor_rects, monitor_layout_signature,
+                    place_tk_window_right_middle, set_monitors_power_ddc,
                     set_monitors_power_ddc_detail)
 
 # WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE / DEVICE_NOTIFY_WINDOW_HANDLE.
@@ -852,8 +853,17 @@ class CountdownOverlay:
         Returns False (keeping existing windows) when the monitor
         list is transiently empty mid-hotplug; first startup with an
         empty list falls back to the primary screen size."""
-        infos = list_monitor_infos()
+        infos, monitor_err = list_monitor_infos_detail()
+        self._monitor_err = monitor_err
         if not infos:
+            # Never silent (v0.9.32): report why the list is empty
+            # even when keeping old windows / falling back, so the
+            # backend sees ov_monitor_err instead of guessing.
+            try:
+                _write_ov_diag(ov_monitor_err=str(monitor_err)[:200],
+                               ov_monitor_infos="[]")
+            except Exception:
+                pass
             if self._countdown_windows:
                 return False
             sw, sh = (self.root.winfo_screenwidth(),
@@ -870,6 +880,7 @@ class CountdownOverlay:
         self.version_label = None
         text = _countdown_text(self._unknown, self._remaining,
                                self._paused, self._parent_mode)
+        self._placement_results = []
         for info in infos:
             work = tuple(info["work"])
             win = tk.Toplevel(self.root)
@@ -914,37 +925,89 @@ class CountdownOverlay:
             # at the creating monitor's DPI/text and clipped the
             # version + buttons after a layout change (v0.9.28/29
             # real-machine photos). Only +x+y: Tk auto-sizes.
-            win.update_idletasks()
+            # v0.9.31: Tk geometry("+x+y") is NOT virtual-screen
+            # coords (-X = from primary right edge) and withdraw-state
+            # overrideredirect placement is often ignored -> window
+            # landed mid-Dell, different every start. Realize first
+            # (alpha 0 = no flash), then SetWindowPos in Win32 space.
             try:
-                req_w = int(win.winfo_reqwidth())
-                req_h = int(win.winfo_reqheight())
-            except (TypeError, ValueError):
-                req_w, req_h = 300, 120
-            px, py = countdown_position(work, req_w, req_h)
-            win.geometry(f"{px:+d}{py:+d}")
+                win.attributes("-alpha", 0.0)
+            except Exception:
+                pass
             win.deiconify()
+            win.update()
+            ok, info = place_tk_window_right_middle(win, work)
+            if not ok:  # off-Windows/tests fallback: Tk position only
+                win.update_idletasks()
+                try:
+                    req_w = int(win.winfo_reqwidth())
+                    req_h = int(win.winfo_reqheight())
+                except (TypeError, ValueError):
+                    req_w, req_h = 300, 120
+                px, py = countdown_position(work, req_w, req_h)
+                win.geometry(f"{px:+d}{py:+d}")
+                info = {"err": info.get("err", ""), "fallback": (px, py)}
+            self._placement_results.append(info)
+            try:
+                win.attributes("-alpha", 1.0)
+            except Exception:
+                pass
             self._countdown_windows.append((win, work))
         self.label = self._labels[0] if self._labels else None
         self._countdown_sig = monitor_layout_signature(infos)
         self._rebuild_count += 1
         try:
             _write_ov_diag(
-                ov_dpi_mode=1,
+                ov_monitor_err=str(getattr(self, "_monitor_err", ""))[:200],
                 ov_monitor_infos=str(infos)[:500],
-                ov_countdown_geoms=str([
-                    (w.winfo_x(), w.winfo_y(), w.winfo_width(),
-                     w.winfo_height(), w.winfo_reqwidth(),
-                     w.winfo_reqheight())
-                    for w, _ in self._countdown_windows])[:400],
+                ov_countdown_geoms=str(self._placement_results)[:400],
+                ov_placement_err=";".join(
+                    str(r.get("err", "")) for r in self._placement_results
+                    if r.get("err"))[:200],
                 ov_last_rebuild_reason=str(reason),
                 ov_rebuild_count=self._rebuild_count,
             )
         except Exception:
             pass
+        # Login-time topology may still be settling (USB-C dock):
+        # silently re-place at +1s/+3s (<=2px skip = zero flicker).
+        for _delay in (1000, 3000):
+            try:
+                self.root.after(_delay, self.ensure_countdown_positions)
+            except Exception:
+                pass
         return True
 
+    def ensure_countdown_positions(self) -> None:
+        """Tk thread: re-place every countdown window right-middle
+        via SetWindowPos; correct position = no move, no flicker."""
+        results = []
+        for win, work in list(getattr(self, "_countdown_windows", [])):
+            try:
+                ok, info = place_tk_window_right_middle(win, work)
+            except Exception as exc:
+                ok, info = False, {"err": f"exc:{type(exc).__name__}"}
+            results.append(info)
+        if results:
+            self._placement_results = results
+            try:
+                _write_ov_diag(
+                    ov_countdown_geoms=str(results)[:400],
+                    ov_placement_err=";".join(
+                        str(r.get("err", "")) for r in results
+                        if r.get("err"))[:200],
+                )
+            except Exception:
+                pass
+
     def _primary_work_rect(self):
-        infos = list_monitor_infos()
+        infos, monitor_err = list_monitor_infos_detail()
+        self._monitor_err = monitor_err
+        if monitor_err:
+            try:
+                _write_ov_diag(ov_monitor_err=str(monitor_err)[:200])
+            except Exception:
+                pass
         for info in infos:
             if info.get("primary"):
                 return tuple(info["work"])
@@ -973,19 +1036,10 @@ class CountdownOverlay:
         def _apply():
             for lb in labels:
                 lb.config(text=text)
-            for win, work in windows:
-                try:
-                    wx, wy, ww, wh = work
-                    x, y = int(win.winfo_x()), int(win.winfo_y())
-                    w, h = int(win.winfo_width()), int(win.winfo_height())
-                    if x + w > wx + ww or y + h > wy + wh \
-                            or x < wx or y < wy:
-                        req_w = int(win.winfo_reqwidth())
-                        req_h = int(win.winfo_reqheight())
-                        px, py = countdown_position(work, req_w, req_h)
-                        win.geometry(f"{px:+d}{py:+d}")
-                except Exception:
-                    pass
+            # Text width may have changed: re-place in Win32 space
+            # (<=2px skip, so steady-state renders never move it).
+            if windows:
+                self.ensure_countdown_positions()
 
         self.root.after(0, _apply)
 

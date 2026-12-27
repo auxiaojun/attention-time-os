@@ -1,4 +1,4 @@
-"""v0.9.30: countdown dual-monitor / DPI rebuild (Antigravity plan).
+"""v0.9.31: countdown dual-monitor / DPI rebuild (Antigravity plan).
 
 Root causes fixed: per-monitor DPI awareness with Tk 8.6 (no
 WM_DPICHANGED, global tk scaling) clipped the box; WxH locked into
@@ -90,8 +90,8 @@ class TestCountdownRebuild(unittest.TestCase):
     def _make(self, infos, tk_mock=None):
         tk_mock = tk_mock or _mock_tk()
         with mock.patch.object(overlay, "tk", tk_mock), \
-                mock.patch.object(overlay, "list_monitor_infos",
-                                  return_value=infos), \
+                mock.patch.object(overlay, "list_monitor_infos_detail",
+                                  return_value=(infos, "")), \
                 mock.patch.object(overlay, "_write_ov_diag") as diag:
             ov = overlay.CountdownOverlay(lambda: None, lambda: None)
         return ov, tk_mock, diag
@@ -126,8 +126,8 @@ class TestCountdownRebuild(unittest.TestCase):
         ov, tk_mock, _diag = self._make(infos)
         before = list(ov._countdown_windows)
         with mock.patch.object(overlay, "tk", tk_mock), \
-                mock.patch.object(overlay, "list_monitor_infos",
-                                  return_value=[]):
+                mock.patch.object(overlay, "list_monitor_infos_detail",
+                                  return_value=([], "zero_monitors")):
             self.assertFalse(ov.rebuild_countdown_windows(reason="hotplug"))
         self.assertEqual(ov._countdown_windows, before)
         tk_mock.Toplevel.return_value.destroy.assert_not_called()
@@ -141,8 +141,8 @@ class TestCountdownRebuild(unittest.TestCase):
         ov._parent_mode = False
         tk_mock.Label.reset_mock()
         with mock.patch.object(overlay, "tk", tk_mock), \
-                mock.patch.object(overlay, "list_monitor_infos",
-                                  return_value=infos), \
+                mock.patch.object(overlay, "list_monitor_infos_detail",
+                                  return_value=(infos, "")), \
                 mock.patch.object(overlay, "_write_ov_diag"):
             self.assertTrue(ov.rebuild_countdown_windows(reason="test"))
         texts = [c.kwargs.get("text") for c in tk_mock.Label.call_args_list]
@@ -160,8 +160,8 @@ class TestCountdownRebuild(unittest.TestCase):
         count_before = ov._rebuild_count
         ov._rebuild_due_at = time.monotonic() - 1
         with mock.patch.object(overlay, "tk", tk_mock), \
-                mock.patch.object(overlay, "list_monitor_infos",
-                                  return_value=infos), \
+                mock.patch.object(overlay, "list_monitor_infos_detail",
+                                  return_value=(infos, "")), \
                 mock.patch.object(overlay, "_write_ov_diag"):
             self.assertTrue(ov.process_pending_rebuild())
         self.assertEqual(ov._rebuild_count, count_before + 1)
@@ -171,7 +171,7 @@ class TestCountdownRebuild(unittest.TestCase):
         infos = [_info((0, 0, 1920, 1080), (0, 0, 1920, 1040), True)]
         _ov, _tk, diag = self._make(infos)
         kwargs = diag.call_args.kwargs
-        self.assertEqual(kwargs["ov_dpi_mode"], 1)
+        self.assertIn("ov_placement_err", kwargs)
         self.assertIn("ov_monitor_infos", kwargs)
         self.assertIn("ov_countdown_geoms", kwargs)
         self.assertEqual(kwargs["ov_last_rebuild_reason"], "init")
@@ -251,7 +251,7 @@ class TestSourceContract(unittest.TestCase):
         self.assertIn("def list_monitor_rects()", src)
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.30")
+        self.assertEqual(APP_VERSION, "0.9.32")
 
 
 if __name__ == "__main__":
