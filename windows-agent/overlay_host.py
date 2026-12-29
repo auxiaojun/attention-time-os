@@ -377,7 +377,10 @@ def main() -> int:
             _last_poll_diag[0] = now
             try:
                 from overlay import _write_ov_diag
+                from winapi import foreground_window_info
+                _fg_app, _fg_title = foreground_window_info()
                 _write_ov_diag(
+                    ov_fg_app=_fg_app, ov_fg_title=_fg_title,
                     ov_poll_ts=time.time(),
                     ov_cover_shown=bool(getattr(overlay, "cover_shown", False)),
                     ov_wake_armed=bool(getattr(overlay, "_wake_armed", False)),

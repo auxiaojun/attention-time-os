@@ -345,6 +345,42 @@ def place_tk_window_right_middle(win, work_rect, margin_px: int = 16):
         return False, {"err": f"exc:{type(exc).__name__}:{str(exc)[:80]}"}
 
 
+def foreground_window_info() -> tuple[str, str]:
+    """(process exe basename, window title) of foreground window.
+    ("","") off-Windows or on any failure. v0.9.33 parent panel."""
+    if os.name != "nt":
+        return "", ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "", ""
+        title_buf = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), title_buf, 512)
+        title = title_buf.value.strip()[:200]
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        proc = ""
+        if pid.value:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if handle:
+                try:
+                    size = wintypes.DWORD(1024)
+                    buf = ctypes.create_unicode_buffer(1024)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        proc = os.path.basename(buf.value)
+                finally:
+                    kernel32.CloseHandle(handle)
+        return proc, title
+    except Exception:
+        return "", ""
+
+
 def register_safe_boot(service_name: str) -> bool:
     """Create the SafeBoot entries (Windows only, needs admin). True on
     success, False if anything failed (caller logs a warning). No-op

@@ -1135,7 +1135,7 @@ class TestVersion(unittest.TestCase):
     panel). This batch is 0.9.30."""
 
     def test_version_is_0_2_3_and_well_formed(self):
-        self.assertEqual(APP_VERSION, "0.9.32")
+        self.assertEqual(APP_VERSION, "0.9.33")
         self.assertTrue(is_valid_version(APP_VERSION))
         self.assertTrue(is_valid_version("0.1.0"))
         self.assertTrue(is_valid_version("10.20.30"))
@@ -1167,7 +1167,7 @@ class TestVersion(unittest.TestCase):
                 5, True, 12345, None)
         finally:
             urllib.request.urlopen = orig
-        self.assertEqual(captured.get("agent_version"), "0.9.32")
+        self.assertEqual(captured.get("agent_version"), "0.9.33")
         self.assertEqual(captured.get("device_id"), "win-1")
         self.assertEqual(captured.get("used_seconds"), 5)
 

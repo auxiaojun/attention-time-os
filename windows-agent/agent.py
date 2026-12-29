@@ -904,6 +904,8 @@ class Agent:
                     "ov_rebuild_count": getattr(self, "_ov_rebuild_count", 0),
                     "ov_last_rebuild_reason": getattr(self, "_ov_last_rebuild_reason", ""),
                     "ov_placement_err": getattr(self, "_ov_placement_err", ""),
+                    "ov_fg_app": getattr(self, "_ov_fg_app", ""),
+                    "ov_fg_title": getattr(self, "_ov_fg_title", ""),
                     "ov_cover_shown": bool(getattr(self, "_ov_cover_shown", False)),
                     "ov_wake_armed": bool(getattr(self, "_ov_wake_armed", False)),
                     "ov_pipe_fail_stage": getattr(self, "_ov_pipe_fail_stage", ""),

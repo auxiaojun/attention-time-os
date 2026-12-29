@@ -85,7 +85,7 @@ class DetailCase(unittest.TestCase):
 
 class TestDetail(DetailCase):
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.32")
+        self.assertEqual(APP_VERSION, "0.9.33")
 
     def test_success_err_empty(self):
         infos, err = self.run_fake(_fake(), winapi.list_monitor_infos_detail)

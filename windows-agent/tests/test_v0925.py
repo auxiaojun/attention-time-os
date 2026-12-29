@@ -185,7 +185,7 @@ class TestReminderAndVersion(unittest.TestCase):
         self.assertEqual(REST_REMINDER_MINUTES, (20, 10, 1))
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.32")
+        self.assertEqual(APP_VERSION, "0.9.33")
 
 
 if __name__ == "__main__":
