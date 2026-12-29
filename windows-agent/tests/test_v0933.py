@@ -18,4 +18,7 @@ class TestV0933(unittest.TestCase):
         s = open(p, encoding="utf-8").read()
         for k in ("fgBody", "classifyFg", "当前前台应用", "游戏", "视频", "浏览器"):
             self.assertIn(k, s)
+        # cast must not match podcast (audit v0.9.33)
+        self.assertNotIn("mirroring|cast/", s)
+        self.assertIn("screen[ _-]?cast", s)
 if __name__ == "__main__": unittest.main()

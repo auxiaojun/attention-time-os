@@ -71,7 +71,7 @@
     <button id="lockBtn" class="danger">立即锁定</button>
     <button id="unlockBtn" class="ghost">解除锁定</button>
     <div style="margin-top:10px">
-      <button id="restTestBtn" class="ghost">测试强制休息（立即锁 10 分钟）</button>
+      <button id="restTestBtn" class="ghost">测试强制休息（立即锁 15 分钟）</button>
       <button id="reminderTestBtn" class="ghost">测试休息提醒</button>
     </div>
     <div style="margin-top:10px">
@@ -86,6 +86,27 @@
     <table><thead><tr><th>设备</th><th>平台</th><th>版本</th><th>已用</th><th>最后在线</th></tr></thead>
     <tbody id="devicesBody"></tbody></table>
     <p class="muted">版本是笔记本上报的安装包版本（v0.2.0 起上报）。显示“未知（旧版）”说明那台电脑还是 0.2.0 之前的安装包，需要重装新版。</p>
+  </div>
+
+  <div class="card">
+    <h2>当前前台应用</h2>
+    <table><thead><tr><th>设备</th><th>分类</th><th>应用</th><th>窗口标题</th></tr></thead>
+    <tbody id="fgBody"></tbody></table>
+    <p class="muted">电脑约 15 秒上报一次前台窗口，点「刷新」看最新。分类按进程名和标题粗分：浏览器里看视频会按标题识别为视频，其余浏览器活动归浏览器。</p>
+  </div>
+
+  <div class="card">
+    <h2>强制休息倒计时</h2>
+    <table><thead><tr><th>设备</th><th>已连续使用</th><th>距 1.5 小时休息</th><th>状态</th></tr></thead>
+    <tbody id="restBody"></tbody></table>
+    <p class="muted">连续亮屏使用满 1.5 小时强制休息 15 分钟；息屏 / 锁屏 / 离开满 10 分钟，连续计时清零重新起算。数据来自电脑约 15 秒一次的上报，点「刷新」看最新。</p>
+  </div>
+
+  <div class="card">
+    <h2>今日使用时间段</h2>
+    <table><thead><tr><th>时段（美东）</th><th>实际使用</th><th>设备</th></tr></thead>
+    <tbody id="segmentsBody"></tbody></table>
+    <p class="muted">按计时记录推导：连续使用为一段，中间停用（锁屏 / 息屏 / 离开）超过 5 分钟就断开成下一段。开始时间是近似值（误差约十几秒）。</p>
   </div>
 
   <div class="card">
@@ -150,6 +171,36 @@ async function refresh() {
   const usedById = Object.fromEntries((d.per_device||[]).map(x => [x.device_id, x.s]));
   $('devicesBody').innerHTML = (d.devices||[]).map(x =>
     `<tr><td>${esc(x.label || x.device_id)}</td><td>${esc(x.platform)}</td><td>${x.agent_version ? 'v' + x.agent_version : '未知（旧版）'}</td><td>${fmt(usedById[x.device_id]||0)}</td><td>${x.last_seen_at ? new Date(x.last_seen_at*1000).toLocaleTimeString() : '—'}</td></tr>`).join('') || '<tr><td colspan="5">暂无设备</td></tr>';
+  const classifyFg = (proc, title) => {
+    const p = (proc||'').toLowerCase(), t = (title||'').toLowerCase();
+    if (/airdroid|aircast|scrcpy|投屏|mirroring|screen[ _-]?cast|letsview|apowermirror/.test(p) || /airdroid|投屏/.test(t)) return '投屏';
+    if (/youtube|netflix|bilibili|twitch|disney|hulu|prime video|stremio|视频|电影/.test(t)) return '视频';
+    if (/vlc|potplayer|mpv|mpc-hc|media player|stremio/.test(p)) return '视频';
+    if (/roblox|minecraft|fortnite|steam|epicgames|clash royale|clash|league|valorant|genshin|gulper|io game|游戏/.test(p + ' ' + t)) return '游戏';
+    if (/chrome|msedge|firefox|brave|opera|arc|safari/.test(p)) return '浏览器';
+    if (/lx music|spotify|music|podcast/.test(p)) return '音乐';
+    return '其他';
+  };
+  $('fgBody').innerHTML = (d.devices||[]).map(x => {
+    const g = x.diag || {};
+    if (!g.ov_fg_app && !g.ov_fg_title)
+      return `<tr><td>${esc(x.label || x.device_id)}</td><td colspan="3">未知（旧版未上报或设备离线）</td></tr>`;
+    return `<tr><td>${esc(x.label || x.device_id)}</td><td>${classifyFg(g.ov_fg_app, g.ov_fg_title)}</td><td>${esc(g.ov_fg_app || '—')}</td><td>${esc(g.ov_fg_title || '—')}</td></tr>`;
+  }).join('') || '<tr><td colspan="4">暂无设备</td></tr>';
+  const REST_AFTER = 90 * 60;
+  $('restBody').innerHTML = (d.devices||[]).map(x => {
+    const g = x.diag || {};
+    if (typeof g.streak_seconds !== 'number')
+      return `<tr><td>${esc(x.label || x.device_id)}</td><td colspan="3">未知（设备未上报）</td></tr>`;
+    if (g.resting)
+      return `<tr><td>${esc(x.label || x.device_id)}</td><td>${fmt(g.streak_seconds)}</td><td>—</td><td>休息中，还剩 ${fmt(g.rest_remaining_seconds || 0)}</td></tr>`;
+    const toRest = Math.max(0, REST_AFTER - g.streak_seconds);
+    return `<tr><td>${esc(x.label || x.device_id)}</td><td>${fmt(g.streak_seconds)}</td><td>还剩 ${fmt(toRest)}</td><td>${g.counting ? '使用中' : '未在计时（息屏/锁屏/离开，满 10 分钟清零）'}</td></tr>`;
+  }).join('') || '<tr><td colspan="4">暂无设备</td></tr>';
+  const labelById = Object.fromEntries((d.devices||[]).map(x => [x.device_id, x.label || x.device_id]));
+  const hhmm = ts => new Date(ts*1000).toLocaleTimeString('zh-CN', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
+  $('segmentsBody').innerHTML = (d.segments||[]).map(x =>
+    `<tr><td>${hhmm(x.start_at)} – ${hhmm(x.end_at)}</td><td>${Math.round(x.used_seconds/60)} 分钟</td><td>${esc(labelById[x.device_id] || x.device_id)}</td></tr>`).join('') || '<tr><td colspan="3">今天还没有使用记录</td></tr>';
   $('whitelistBody').innerHTML = (d.whitelist||[]).map(x =>
     `<tr><td>${esc(x.device_id)}</td><td>${esc(x.app_label || x.app_id)}</td><td>熄屏音频</td></tr>`).join('') || '<tr><td colspan="3">未设置（默认：LX Music）</td></tr>';
   $('actionsBody').innerHTML = (d.recent_actions||[]).map(x =>
