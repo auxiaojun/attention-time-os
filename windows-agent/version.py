@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re as _re
 
-APP_VERSION = "0.9.33"
+APP_VERSION = "0.9.52"  # based on v0.9.33; 0.9.34-0.9.51 audit-loop builds were discarded, never installed
 
 _VERSION_RE = _re.compile(r"^\d+\.\d+\.\d+$")
 

@@ -56,7 +56,7 @@ class CountdownSizingSourceTests(unittest.TestCase):
         self.assertIn("countdown_position(work, req_w, req_h)", src)
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.33")
+        self.assertEqual(APP_VERSION, "0.9.52")
 
 
 if __name__ == "__main__":

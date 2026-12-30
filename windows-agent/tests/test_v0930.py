@@ -251,7 +251,7 @@ class TestSourceContract(unittest.TestCase):
         self.assertIn("def list_monitor_rects()", src)
 
     def test_version(self):
-        self.assertEqual(APP_VERSION, "0.9.33")
+        self.assertEqual(APP_VERSION, "0.9.52")
 
 
 if __name__ == "__main__":

@@ -345,40 +345,74 @@ def place_tk_window_right_middle(win, work_rect, margin_px: int = 16):
         return False, {"err": f"exc:{type(exc).__name__}:{str(exc)[:80]}"}
 
 
-def foreground_window_info() -> tuple[str, str]:
-    """(process exe basename, window title) of foreground window.
-    ("","") off-Windows or on any failure. v0.9.33 parent panel."""
+def foreground_window_info_detail() -> tuple[str, str, str]:
+    """(process exe basename, window title, err) of foreground window.
+
+    v0.9.52 (based on v0.9.33): err is "" on success, else a short
+    code the parent panel can show (no_fg / no_pid / open / query /
+    exc:<type> / non_nt) instead of silently reporting empty — the
+    v0.9.33 silent ("","") made "not uploaded" undiagnosable.
+    Also declares full ctypes signatures: without restype=HANDLE,
+    OpenProcess's 64-bit handle was truncated to a 32-bit int, so
+    QueryFullProcessImageNameW could fail intermittently and the
+    process name came back empty while the title was present."""
     if os.name != "nt":
-        return "", ""
+        return "", "", "non_nt"
     try:
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [
+            wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return "", ""
+            return "", "", "no_fg"
         title_buf = ctypes.create_unicode_buffer(512)
-        user32.GetWindowTextW(wintypes.HWND(hwnd), title_buf, 512)
+        user32.GetWindowTextW(hwnd, title_buf, 512)
         title = title_buf.value.strip()[:200]
         pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
-        proc = ""
-        if pid.value:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-            if handle:
-                try:
-                    size = wintypes.DWORD(1024)
-                    buf = ctypes.create_unicode_buffer(1024)
-                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                        proc = os.path.basename(buf.value)
-                finally:
-                    kernel32.CloseHandle(handle)
-        return proc, title
-    except Exception:
-        return "", ""
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return "", title, "no_pid"
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not handle:
+            return "", title, "open"
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if not kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return "", title, "query"
+            return os.path.basename(buf.value), title, ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception as exc:
+        return "", "", f"exc:{type(exc).__name__}"
+
+
+def foreground_window_info() -> tuple[str, str]:
+    """(process exe basename, window title) of foreground window.
+    ("","") off-Windows or on any failure. v0.9.33 parent panel."""
+    app, title, _err = foreground_window_info_detail()
+    return app, title
 
 
 def register_safe_boot(service_name: str) -> bool:

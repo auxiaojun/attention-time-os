@@ -9,7 +9,7 @@ def _src(n):
     with open(os.path.join(SRC, n), encoding="utf-8") as f: return f.read()
 
 class TestV0931(unittest.TestCase):
-    def test_version(self): self.assertEqual(APP_VERSION, "0.9.33")
+    def test_version(self): self.assertEqual(APP_VERSION, "0.9.52")
     def test_place_off_windows(self):
         ok, info = winapi.place_tk_window_right_middle(object(), (0,0,1920,1040))
         if os.name != "nt":

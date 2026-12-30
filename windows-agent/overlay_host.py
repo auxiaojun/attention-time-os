@@ -283,6 +283,26 @@ def wake_check_once(overlay, watcher, user32=None, now=None) -> None:
     if any(user32.GetAsyncKeyState(k) & 0x8001 for k in WAKE_VKS):
         overlay.dismiss_black_cover(reason="async_key")
 
+def should_write_fg_diag(watcher) -> bool:
+    """Only the console-foreground session may write the shared
+    ov_diag foreground fields (v0.9.52, based on v0.9.33).
+
+    An overlay runs in EVERY logged-on session and all of them write
+    the same ProgramData ov_diag.json. The display report was already
+    gated this way, but the foreground-app diag write was not: the
+    parent's background session kept overwriting Charlie's foreground
+    app/title with its own (empty or lock-screen) values every 5 s,
+    so the panel showed unknown/wrong app while Charlie was using
+    the computer. No watcher (or a watcher that cannot tell) keeps
+    the old fail-open behaviour."""
+    if watcher is None:
+        return True
+    try:
+        return bool(watcher._is_foreground_session())
+    except Exception:
+        return True
+
+
 def main() -> int:
     if os.name != "nt":
         print("overlay_host.py runs on Windows only.", file=sys.stderr)
@@ -375,18 +395,31 @@ def main() -> int:
         now = time.monotonic()
         if now - _last_poll_diag[0] >= 5.0:
             _last_poll_diag[0] = now
-            try:
-                from overlay import _write_ov_diag
-                from winapi import foreground_window_info
-                _fg_app, _fg_title = foreground_window_info()
-                _write_ov_diag(
-                    ov_fg_app=_fg_app, ov_fg_title=_fg_title,
-                    ov_poll_ts=time.time(),
-                    ov_cover_shown=bool(getattr(overlay, "cover_shown", False)),
-                    ov_wake_armed=bool(getattr(overlay, "_wake_armed", False)),
-                )
-            except Exception:
-                pass
+            # v0.9.52: background sessions must not overwrite the
+            # foreground session's app/title in the shared diag file.
+            if should_write_fg_diag(watcher):
+                try:
+                    from overlay import _write_ov_diag
+                    from winapi import foreground_window_info_detail
+                    _fg_app, _fg_title, _fg_err = \
+                        foreground_window_info_detail()
+                    _write_ov_diag(
+                        ov_fg_app=_fg_app, ov_fg_title=_fg_title,
+                        ov_fg_err=_fg_err,
+                        ov_poll_ts=time.time(),
+                        ov_cover_shown=bool(
+                            getattr(overlay, "cover_shown", False)),
+                        ov_wake_armed=bool(
+                            getattr(overlay, "_wake_armed", False)),
+                    )
+                except Exception as _exc:
+                    try:
+                        from overlay import _write_ov_diag
+                        _write_ov_diag(
+                            ov_fg_err=f"overlay_exc:{type(_exc).__name__}",
+                            ov_poll_ts=time.time())
+                    except Exception:
+                        pass
         poll_once(overlay, status_path=STATUS_PATH, lock_path=LOCK_PATH,
                   lock_ui_path=LOCK_UI_PATH, now_mono_ms=monotonic_ms(),
                   watcher=watcher)

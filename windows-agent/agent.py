@@ -906,6 +906,7 @@ class Agent:
                     "ov_placement_err": getattr(self, "_ov_placement_err", ""),
                     "ov_fg_app": getattr(self, "_ov_fg_app", ""),
                     "ov_fg_title": getattr(self, "_ov_fg_title", ""),
+                    "ov_fg_err": getattr(self, "_ov_fg_err", ""),
                     "ov_cover_shown": bool(getattr(self, "_ov_cover_shown", False)),
                     "ov_wake_armed": bool(getattr(self, "_ov_wake_armed", False)),
                     "ov_pipe_fail_stage": getattr(self, "_ov_pipe_fail_stage", ""),

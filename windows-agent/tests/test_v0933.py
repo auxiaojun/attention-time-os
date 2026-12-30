@@ -4,7 +4,7 @@ from version import APP_VERSION
 import winapi
 
 class TestV0933(unittest.TestCase):
-    def test_version(self): self.assertEqual(APP_VERSION, "0.9.33")
+    def test_version(self): self.assertEqual(APP_VERSION, "0.9.52")
     def test_fg_off_windows(self):
         if os.name != "nt": self.assertEqual(winapi.foreground_window_info(), ("", ""))
     def test_wiring(self):
@@ -18,7 +18,7 @@ class TestV0933(unittest.TestCase):
         s = open(p, encoding="utf-8").read()
         for k in ("fgBody", "classifyFg", "当前前台应用", "游戏", "视频", "浏览器"):
             self.assertIn(k, s)
-        # cast must not match podcast (audit v0.9.33)
+        # cast must not match podcast (audit v0.9.52)
         self.assertNotIn("mirroring|cast/", s)
         self.assertIn("screen[ _-]?cast", s)
 if __name__ == "__main__": unittest.main()
